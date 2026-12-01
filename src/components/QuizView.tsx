@@ -30,10 +30,39 @@ import {
   History,
   Building2,
   Plane,
-  Ship
+  Ship,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  Pause,
+  Play,
+  Shuffle,
+  Trash2,
+  Clock
 } from 'lucide-react';
 import { SparePartItem, CompatItem, ChangeItem, PriceChangeRecord } from '../data/initialData';
+import { QuizHistoryRecord, QuizProgressRecord } from '../services/googleSheetsService';
 import { extractPhoneModel } from '../utils/productUtils';
+import {
+  QuizMode,
+  PricePracticeTarget,
+  QuestionItem,
+  PhasedQuizSession,
+  PhaseWrongAnswer,
+  buildPhasesFromQuestions,
+  createPhasedSession,
+  recordPhaseCompletion,
+  computePhasedSessionStats,
+  savePhasedSessionLocal,
+  loadPhasedSessionLocal,
+  serializePhasedSessionToProgressRecord,
+  deserializeProgressRecordToPhasedSession
+} from '../utils/quizPhaseEngine';
+import {
+  StudyPreviewScreen,
+  PhaseResultScreen,
+  FinalLearningSummaryScreen
+} from './QuizPhaseScreens';
 import { sound } from '../services/soundService';
 
 export interface QuizViewProps {
@@ -41,6 +70,11 @@ export interface QuizViewProps {
   compatList: CompatItem[];
   changesList: ChangeItem[];
   priceChanges?: PriceChangeRecord[];
+  quizHistory?: QuizHistoryRecord[];
+  savedQuizProgress?: QuizProgressRecord | null;
+  onSaveQuizResult?: (record: QuizHistoryRecord) => void;
+  onSaveQuizProgress?: (progress: QuizProgressRecord) => void;
+  onClearQuizProgress?: () => void;
   onAddPriceChange?: (record: Omit<PriceChangeRecord, 'id'>) => void;
   onDeletePriceChange?: (id: string) => void;
   onAddPart?: (part: Omit<SparePartItem, 'id'>) => void;
@@ -49,44 +83,10 @@ export interface QuizViewProps {
   onStreakUpdate: (streak: number) => void;
 }
 
-export type QuizMode = 'mcq' | 'type' | 'truefalse' | 'any' | 'match' | 'samePrice' | 'compat' | 'changes' | 'survival' | 'pricetracker' | 'series';
+export type { QuizMode, PricePracticeTarget, QuestionItem };
 export type CompatSubMode = 'mcq' | 'match' | 'truefalse' | 'type';
 export type SelMode = 'random' | 'range' | 'custom';
 export type FlowMode = 'quiz' | 'learn';
-export type PricePracticeTarget = 'all' | 'dirham' | 'costUsd' | 'salesPrice';
-
-export interface QuestionItem {
-  id: string;
-  title: string;
-  subtitle?: string;
-  correctVal: string;
-  priceKind: 'D' | 'costUsd' | 'salesPrice' | 'yuan' | 'allThree';
-  rawItem: SparePartItem | CompatItem | ChangeItem | PriceChangeRecord;
-  breakdownStr: string;
-  assignedMode?: 'mcq' | 'type' | 'truefalse';
-  allThreeAnswers?: {
-    d: number;
-    usd: number;
-    salesPrice: number;
-  };
-  seriesModel?: string;
-  seriesPartName?: string;
-  seriesPartIndex?: number;
-  seriesTotalParts?: number;
-  priceTargetLabel?: string;
-  priceStep?: string;
-  priceTrackerType?: 'new' | 'increase' | 'decrease';
-  oldD?: number;
-  newD?: number;
-  oldUsd?: number;
-  newUsd?: number;
-  deltaD?: number;
-  percentage?: number;
-  date?: string;
-  companyName?: string;
-  shippingMethod?: 'air' | 'sea' | string;
-  origin?: 'Dubai' | 'China' | string;
-}
 
 export { extractPhoneModel } from '../utils/productUtils';
 
@@ -105,6 +105,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
   compatList,
   changesList,
   priceChanges = [],
+  quizHistory = [],
+  savedQuizProgress = null,
+  onSaveQuizResult,
+  onSaveQuizProgress,
+  onClearQuizProgress,
   onAddPriceChange,
   onDeletePriceChange,
   onAddPart,
@@ -124,36 +129,44 @@ export const QuizView: React.FC<QuizViewProps> = ({
   const [sortOrder, setSortOrder] = useState<'cheap' | 'expensive' | 'az'>('cheap');
   const [startRank, setStartRank] = useState<number>(1);
   const [questionCount, setQuestionCount] = useState<number>(20);
-  const [isCustomCount, setIsCustomCount] = useState<boolean>(false);
-  const [customCountInput, setCustomCountInput] = useState<string>('20');
+  const [phaseSizeMode, setPhaseSizeMode] = useState<'preset' | 'custom' | 'all'>('preset');
+  const [phaseSizePreset, setPhaseSizePreset] = useState<number>(10);
+  const [phaseCustomInput, setPhaseCustomInput] = useState<string>('10');
+  const [shuffleOrder, setShuffleOrder] = useState<boolean>(false);
   const [pricePracticeTarget, setPricePracticeTarget] = useState<PricePracticeTarget>('dirham');
   const [timerDuration, setTimerDuration] = useState<number>(0);
+  const [showQuizHistory, setShowQuizHistory] = useState<boolean>(false);
 
-  // Category green box preview state
+  // Category green box preview state + filter/sort
   const [previewCategory, setPreviewCategory] = useState<string>('SAMSUNG / LCD');
   const [previewSearch, setPreviewSearch] = useState<string>('');
+  const [previewSelectionFilter, setPreviewSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
+  const [previewPriceMin, setPreviewPriceMin] = useState<string>('');
+  const [previewPriceMax, setPreviewPriceMax] = useState<string>('');
+  const [previewSortField, setPreviewSortField] = useState<'default' | 'name' | 'cat' | 'd' | 'yuan' | 'usd' | 'salesPrice'>('default');
+  const [previewSortDir, setPreviewSortDir] = useState<'asc' | 'desc'>('asc');
 
   // Custom model picker state
   const [customSearch, setCustomSearch] = useState('');
   const [customPickedIds, setCustomPickedIds] = useState<Set<string>>(new Set());
+  const [quizSetupError, setQuizSetupError] = useState<string | null>(null);
 
-  // Running Quiz State
-  const [quizPhase, setQuizPhase] = useState<'setup' | 'learn' | 'running' | 'result'>('setup');
+  // Running & Phased Quiz State
+  const [quizPhase, setQuizPhase] = useState<'setup' | 'learn' | 'running' | 'result' | 'final_summary'>('setup');
+  const [phasedSession, setPhasedSession] = useState<PhasedQuizSession | null>(() => loadPhasedSessionLocal());
+  const [studyElapsedSec, setStudyElapsedSec] = useState<number>(0);
+  const [isWrongPracticeMode, setIsWrongPracticeMode] = useState<boolean>(false);
+  const [wrongPracticeReturnTo, setWrongPracticeReturnTo] = useState<'result' | 'final_summary'>('result');
+  const [lastCompletedScore, setLastCompletedScore] = useState<number>(0);
+  const [lastCompletedTimeSec, setLastCompletedTimeSec] = useState<number>(1);
+  const [lastCompletedWrong, setLastCompletedWrong] = useState<PhaseWrongAnswer[]>([]);
   const [currentQuestions, setCurrentQuestions] = useState<QuestionItem[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [score, setScore] = useState(0);
   const [streak, setStreak] = useState(0);
   const [maxStreak, setMaxStreak] = useState(0);
   const [lives, setLives] = useState(3);
-  const [wrongAnswers, setWrongAnswers] = useState<{ 
-    title: string; 
-    correct: string; 
-    breakdown: string; 
-    userAns?: string;
-    companyName?: string;
-    shippingMethod?: string;
-    origin?: string;
-  }[]>([]);
+  const [wrongAnswers, setWrongAnswers] = useState<PhaseWrongAnswer[]>([]);
 
   // Current Question Interactive State
   const [isAnswered, setIsAnswered] = useState(false);
@@ -163,6 +176,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
   const [timeLeft, setTimeLeft] = useState(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const autoAdvanceRef = useRef<NodeJS.Timeout | null>(null);
+  const quizStartedAtRef = useRef<number | null>(null);
+  const quizSavedResultRef = useRef<boolean>(false);
+  const scoreRef = useRef<number>(0);
+  const streakRef = useRef<number>(0);
+  const maxStreakRef = useRef<number>(0);
+  const wrongAnswersRef = useRef<PhaseWrongAnswer[]>([]);
 
   // Matching Mode State
   const [matchSelectedLeft, setMatchSelectedLeft] = useState<string | null>(null);
@@ -182,6 +201,13 @@ export const QuizView: React.FC<QuizViewProps> = ({
   // Price Tracker Quiz Mode State (Feature 1 & 2C)
   const [priceTrackerQuizFilter, setPriceTrackerQuizFilter] = useState<'all' | 'new' | 'increase' | 'decrease'>('all');
   const [showPriceTrackerHistory, setShowPriceTrackerHistory] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+  const [historySelectedIds, setHistorySelectedIds] = useState<Set<string>>(new Set());
+  const [historySelectionFilter, setHistorySelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
+  const [historyPriceMin, setHistoryPriceMin] = useState('');
+  const [historyPriceMax, setHistoryPriceMax] = useState('');
+  const [historySortField, setHistorySortField] = useState<'default' | 'name' | 'oldD' | 'newD' | 'deltaD' | 'date'>('default');
+  const [historySortDir, setHistorySortDir] = useState<'asc' | 'desc'>('desc');
 
   // Phone Models grouping for Series Products Quiz Mode
   const phoneModelsMap = useMemo(() => {
@@ -237,9 +263,89 @@ export const QuizView: React.FC<QuizViewProps> = ({
     };
   }, [priceChanges]);
 
-  // Learn Mode Batches
-  const [learnBatches, setLearnBatches] = useState<QuestionItem[][]>([]);
-  const [currentBatchIndex, setCurrentBatchIndex] = useState(0);
+  // Live available question pool count & phase preview breakdown for Setup Step 4
+  const availablePoolCount = useMemo(() => {
+    if (specialChallenge === 'compat') return compatList.length;
+    if (specialChallenge === 'pricetracker') {
+      const baseList = (priceChanges && priceChanges.length > 0) ? priceChanges : parts.slice(0, 30);
+      if (priceChanges && priceChanges.length > 0 && priceTrackerQuizFilter !== 'all') {
+        return priceChanges.filter(c => c.type === priceTrackerQuizFilter).length;
+      }
+      return baseList.length;
+    }
+    if (specialChallenge === 'series') {
+      const models = selectedSeriesModel && selectedSeriesModel !== '__all__'
+        ? [selectedSeriesModel]
+        : availablePhoneModels;
+      return models.reduce((sum, m) => sum + (phoneModelsMap[m]?.length || 0), 0);
+    }
+    if (mode === 'changes') {
+      const names = new Set(parts.map(p => p.name));
+      return changesList.filter(c => (/LCD/i.test(c.cat) || /LCD/i.test(c.name)) && names.has(c.name)).length;
+    }
+    if (selMode === 'custom') return customPickedIds.size;
+    if (selectedCats.length > 0) return parts.filter(p => selectedCats.includes(p.cat)).length;
+    return parts.length;
+  }, [
+    specialChallenge,
+    mode,
+    compatList.length,
+    priceChanges,
+    priceTrackerQuizFilter,
+    parts,
+    selectedSeriesModel,
+    availablePhoneModels,
+    phoneModelsMap,
+    changesList,
+    selMode,
+    customPickedIds,
+    selectedCats
+  ]);
+
+  const effectivePhaseSize: number | 'all' = useMemo(() => {
+    if (phaseSizeMode === 'all') return 'all';
+    if (phaseSizeMode === 'custom') {
+      const parsed = parseInt(phaseCustomInput, 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
+    }
+    return phaseSizePreset;
+  }, [phaseSizeMode, phaseSizePreset, phaseCustomInput]);
+
+  const previewPhaseStats = useMemo(() => {
+    if (availablePoolCount <= 0) return { phaseCount: 0, ranges: [] as { num: number; start: number; end: number; count: number }[] };
+    const size = effectivePhaseSize === 'all' ? availablePoolCount : Math.max(1, Number(effectivePhaseSize));
+    const ranges: { num: number; start: number; end: number; count: number }[] = [];
+    for (let i = 0; i < availablePoolCount; i += size) {
+      const end = Math.min(availablePoolCount, i + size);
+      ranges.push({ num: ranges.length + 1, start: i + 1, end, count: end - i });
+    }
+    return { phaseCount: ranges.length, ranges };
+  }, [availablePoolCount, effectivePhaseSize]);
+
+  // Recover unfinished phased session from state, Google Sheet progress record, or localStorage
+  const resumablePhasedSession = useMemo(() => {
+    if (phasedSession) {
+      const st = computePhasedSessionStats(phasedSession);
+      if (st.totalPhases > 0 && (!st.allCompleted || phasedSession.inPhaseQuestionIndex !== undefined)) {
+        return phasedSession;
+      }
+    }
+    if (savedQuizProgress) {
+      const hydrated = deserializeProgressRecordToPhasedSession(savedQuizProgress, parts, compatList, priceChanges);
+      if (hydrated) {
+        const st = computePhasedSessionStats(hydrated);
+        if (st.totalPhases > 0 && (!st.allCompleted || hydrated.inPhaseQuestionIndex !== undefined)) {
+          return hydrated;
+        }
+      }
+    }
+    const local = loadPhasedSessionLocal();
+    if (local) {
+      const st = computePhasedSessionStats(local);
+      if (st.totalPhases > 0 && !st.allCompleted) return local;
+    }
+    return null;
+  }, [phasedSession, savedQuizProgress, parts, compatList, priceChanges]);
 
   const [categorySearchQuery, setCategorySearchQuery] = useState('');
   const [selectedBrandFilter, setSelectedBrandFilter] = useState('ALL');
@@ -273,8 +379,127 @@ export const QuizView: React.FC<QuizViewProps> = ({
       const q = previewSearch.trim().toLowerCase();
       list = list.filter(p => p.name.toLowerCase().includes(q) || p.cat.toLowerCase().includes(q));
     }
+    if (previewSelectionFilter === 'selected') {
+      list = list.filter(p => customPickedIds.has(p.id));
+    } else if (previewSelectionFilter === 'unselected') {
+      list = list.filter(p => !customPickedIds.has(p.id));
+    }
+    const minVal = previewPriceMin.trim() === '' ? null : parseFloat(previewPriceMin);
+    const maxVal = previewPriceMax.trim() === '' ? null : parseFloat(previewPriceMax);
+    if (minVal !== null && !isNaN(minVal)) {
+      list = list.filter(p => p.d >= minVal);
+    }
+    if (maxVal !== null && !isNaN(maxVal)) {
+      list = list.filter(p => p.d <= maxVal);
+    }
+    if (previewSortField !== 'default') {
+      list = [...list].sort((a, b) => {
+        const dir = previewSortDir === 'asc' ? 1 : -1;
+        switch (previewSortField) {
+          case 'name':
+            return a.name.localeCompare(b.name) * dir;
+          case 'cat':
+            return a.cat.localeCompare(b.cat) * dir;
+          case 'd':
+            return (a.d - b.d) * dir;
+          case 'yuan':
+            return ((a.yuan ?? 0) - (b.yuan ?? 0)) * dir;
+          case 'usd':
+            return (a.usd - b.usd) * dir;
+          case 'salesPrice':
+            return (a.salesPrice - b.salesPrice) * dir;
+          default:
+            return 0;
+        }
+      });
+    }
     return list;
-  }, [parts, previewCategory, selectedCats, previewSearch]);
+  }, [
+    parts,
+    previewCategory,
+    selectedCats,
+    previewSearch,
+    previewSelectionFilter,
+    customPickedIds,
+    previewPriceMin,
+    previewPriceMax,
+    previewSortField,
+    previewSortDir
+  ]);
+
+  const filteredPriceHistory = useMemo(() => {
+    let list = priceChanges || [];
+    if (priceTrackerQuizFilter !== 'all') {
+      list = list.filter(r => r.type === priceTrackerQuizFilter);
+    }
+    if (historySearch.trim()) {
+      const q = historySearch.trim().toLowerCase();
+      list = list.filter(r => r.name.toLowerCase().includes(q) || r.cat.toLowerCase().includes(q));
+    }
+    if (historySelectionFilter === 'selected') {
+      list = list.filter(r => historySelectedIds.has(r.id));
+    } else if (historySelectionFilter === 'unselected') {
+      list = list.filter(r => !historySelectedIds.has(r.id));
+    }
+    const minVal = historyPriceMin.trim() === '' ? null : parseFloat(historyPriceMin);
+    const maxVal = historyPriceMax.trim() === '' ? null : parseFloat(historyPriceMax);
+    if (minVal !== null && !isNaN(minVal)) {
+      list = list.filter(r => r.newD >= minVal);
+    }
+    if (maxVal !== null && !isNaN(maxVal)) {
+      list = list.filter(r => r.newD <= maxVal);
+    }
+    if (historySortField !== 'default') {
+      list = [...list].sort((a, b) => {
+        const dir = historySortDir === 'asc' ? 1 : -1;
+        switch (historySortField) {
+          case 'name':
+            return a.name.localeCompare(b.name) * dir;
+          case 'oldD':
+            return (a.oldD - b.oldD) * dir;
+          case 'newD':
+            return (a.newD - b.newD) * dir;
+          case 'deltaD':
+            return (a.deltaD - b.deltaD) * dir;
+          case 'date':
+            return a.date.localeCompare(b.date) * dir;
+          default:
+            return 0;
+        }
+      });
+    }
+    return list;
+  }, [
+    priceChanges,
+    priceTrackerQuizFilter,
+    historySearch,
+    historySelectionFilter,
+    historySelectedIds,
+    historyPriceMin,
+    historyPriceMax,
+    historySortField,
+    historySortDir
+  ]);
+
+  const togglePreviewSort = (field: 'name' | 'cat' | 'd' | 'yuan' | 'usd' | 'salesPrice') => {
+    sound.playTick();
+    if (previewSortField === field) {
+      setPreviewSortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setPreviewSortField(field);
+      setPreviewSortDir('asc');
+    }
+  };
+
+  const toggleHistorySort = (field: 'name' | 'oldD' | 'newD' | 'deltaD' | 'date') => {
+    sound.playTick();
+    if (historySortField === field) {
+      setHistorySortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setHistorySortField(field);
+      setHistorySortDir('asc');
+    }
+  };
 
   const customFilteredProducts = useMemo(() => {
     if (!customSearch.trim()) return parts;
@@ -291,16 +516,29 @@ export const QuizView: React.FC<QuizViewProps> = ({
       subtitle: `Category: ${part.cat}`,
       correctVal: getTargetPrice(part, targetKind),
       priceKind: targetKind,
-      rawItem: part,
+      rawItem: { ...part },
+      allThreeAnswers: {
+        d: part.d,
+        usd: part.usd,
+        salesPrice: part.salesPrice
+      },
       breakdownStr: getBreakdown(part),
       companyName: part.companyName,
       shippingMethod: part.shippingMethod || 'air',
       origin: part.origin || (part.cat && part.cat.includes('LCD') ? 'China' : 'Dubai')
     };
+    quizStartedAtRef.current = Date.now();
+    quizSavedResultRef.current = false;
+    setPhasedSession(null);
+    setIsWrongPracticeMode(false);
     setCurrentQuestions([q]);
     setCurrentIndex(0);
+    scoreRef.current = 0;
+    streakRef.current = 0;
+    wrongAnswersRef.current = [];
     setScore(0);
     setStreak(0);
+    setWrongAnswers([]);
     setQuizPhase('running');
     setIsAnswered(false);
     setSelectedOption(null);
@@ -330,11 +568,17 @@ export const QuizView: React.FC<QuizViewProps> = ({
   };
 
   const handleScoreIncrease = () => {
-    const nextStreak = streak + 1;
+    const nextStreak = streakRef.current + 1;
+    streakRef.current = nextStreak;
     setStreak(nextStreak);
     onStreakUpdate(nextStreak);
-    if (nextStreak > maxStreak) setMaxStreak(nextStreak);
-    setScore(s => s + 1);
+    if (nextStreak > maxStreakRef.current) {
+      maxStreakRef.current = nextStreak;
+      setMaxStreak(nextStreak);
+    }
+    const nextScore = scoreRef.current + 1;
+    scoreRef.current = nextScore;
+    setScore(nextScore);
 
     if (nextStreak >= 3) {
       sound.playStreak(nextStreak);
@@ -344,19 +588,24 @@ export const QuizView: React.FC<QuizViewProps> = ({
   };
 
   const handleMistake = (title: string, correct: string, breakdown: string, userAns?: string, specificQ?: QuestionItem) => {
+    streakRef.current = 0;
     setStreak(0);
     onStreakUpdate(0);
     sound.playWrong();
     const activeQ = specificQ || currentQuestions[currentIndex];
-    setWrongAnswers(prev => [...prev, { 
-      title, 
-      correct, 
-      breakdown, 
+    const mistakeEntry: PhaseWrongAnswer = {
+      questionId: activeQ?.id,
+      title,
+      correct,
+      breakdown,
       userAns,
       companyName: activeQ?.companyName,
       shippingMethod: activeQ?.shippingMethod,
       origin: activeQ?.origin
-    }]);
+    };
+    const nextWrong = [...wrongAnswersRef.current, mistakeEntry];
+    wrongAnswersRef.current = nextWrong;
+    setWrongAnswers(nextWrong);
 
     if (isSurvivalMode) {
       setLives(l => {
@@ -369,7 +618,16 @@ export const QuizView: React.FC<QuizViewProps> = ({
     }
   };
 
-  // Timer logic
+  // Unlimited Study Preview Timer
+  useEffect(() => {
+    if (quizPhase !== 'learn') return;
+    const interval = setInterval(() => {
+      setStudyElapsedSec(prev => prev + 1);
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [quizPhase]);
+
+  // Speed Timer logic during quiz execution
   useEffect(() => {
     if (quizPhase === 'running' && timerDuration > 0 && !isAnswered) {
       setTimeLeft(timerDuration);
@@ -479,7 +737,112 @@ export const QuizView: React.FC<QuizViewProps> = ({
     scheduleNext(allOk);
   };
 
+  const resetQuizRunState = (questions: QuestionItem[]) => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    if (autoAdvanceRef.current) clearTimeout(autoAdvanceRef.current);
+    quizStartedAtRef.current = Date.now();
+    quizSavedResultRef.current = false;
+    scoreRef.current = 0;
+    streakRef.current = 0;
+    maxStreakRef.current = 0;
+    wrongAnswersRef.current = [];
+    setCurrentQuestions([...questions]);
+    setCurrentIndex(0);
+    setScore(0);
+    setStreak(0);
+    setMaxStreak(0);
+    setWrongAnswers([]);
+    setLives(3);
+    setIsAnswered(false);
+    setSelectedOption(null);
+    setTypeInputValue('');
+    setAllThreeD('');
+    setAllThreeUsd('');
+    setAllThreeSales('');
+    setAllThreeResult(null);
+    setMatchSelectedLeft(null);
+    setMatchedPairs(new Set());
+    setMatchFlashKey(null);
+    setFeedback(null);
+  };
+
   const finishQuiz = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    if (autoAdvanceRef.current) clearTimeout(autoAdvanceRef.current);
+
+    const totalQ = currentQuestions.length;
+    const finalWrong = [...wrongAnswersRef.current];
+    const startedAt = quizStartedAtRef.current || Date.now();
+    const durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    const uniqueMissedInMatch = new Set(finalWrong.map(w => w.questionId || w.title)).size;
+    const rawScore = scoreRef.current;
+    const effectiveScore =
+      mode === 'match'
+        ? Math.max(0, Math.min(totalQ, totalQ - uniqueMissedInMatch))
+        : Math.max(0, Math.min(totalQ, rawScore));
+
+    setLastCompletedScore(effectiveScore);
+    setLastCompletedTimeSec(durationSec);
+    setLastCompletedWrong(finalWrong);
+
+    if (!isWrongPracticeMode && phasedSession) {
+      const updatedSession = recordPhaseCompletion(phasedSession, phasedSession.currentPhaseIndex, {
+        correctCount: effectiveScore,
+        wrongAnswers: finalWrong,
+        timeSpentSec: durationSec,
+        maxStreak: maxStreakRef.current
+      });
+      setPhasedSession(updatedSession);
+      savePhasedSessionLocal(updatedSession);
+      const updatedStats = computePhasedSessionStats(updatedSession);
+      if (updatedStats.allCompleted) {
+        onClearQuizProgress?.();
+      } else {
+        onSaveQuizProgress?.(serializePhasedSessionToProgressRecord(updatedSession));
+      }
+
+      if (!quizSavedResultRef.current && totalQ > 0) {
+        quizSavedResultRef.current = true;
+        const finalAcc = Math.round((effectiveScore / totalQ) * 100);
+        const phaseNum = phasedSession.phases[phasedSession.currentPhaseIndex]?.phaseNumber || 1;
+        const modeLabel = `Phase ${String(phaseNum).padStart(2, '0')}/${String(phasedSession.phases.length).padStart(2, '0')} · ${specialChallenge}:${mode}${isSurvivalMode ? ':survival' : ''}`;
+        onSaveQuizResult?.({
+          id: `qh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: new Date().toISOString(),
+          mode: modeLabel,
+          categories: phasedSession.categoriesLabel,
+          questionCount: totalQ,
+          score: effectiveScore,
+          total: totalQ,
+          accuracy: finalAcc,
+          maxStreak: maxStreakRef.current,
+          durationSec,
+          summary: `Phase ${String(phaseNum).padStart(2, '0')}: ${effectiveScore}/${totalQ} (${finalAcc}%) · Target: ${pricePracticeTarget}`
+        });
+      }
+    } else if (!isWrongPracticeMode && !quizSavedResultRef.current && totalQ > 0) {
+      quizSavedResultRef.current = true;
+      const finalAcc = Math.round((effectiveScore / totalQ) * 100);
+      const modeLabel = `${specialChallenge}:${mode}${isSurvivalMode ? ':survival' : ''}`;
+      const catsLabel = specialChallenge === 'series'
+        ? (selectedSeriesModel === '__all__' ? 'All Series' : selectedSeriesModel)
+        : (selectedCats.length > 0 ? selectedCats.join(', ') : 'All Categories');
+      onSaveQuizResult?.({
+        id: `qh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString(),
+        mode: modeLabel,
+        categories: catsLabel,
+        questionCount: totalQ,
+        score: effectiveScore,
+        total: totalQ,
+        accuracy: finalAcc,
+        maxStreak: maxStreakRef.current,
+        durationSec,
+        summary: `${effectiveScore}/${totalQ} (${finalAcc}%) · Target: ${pricePracticeTarget} · Missed: ${finalWrong.length}`
+      });
+      onClearQuizProgress?.();
+    }
+
     setQuizPhase('result');
     sound.playVictory();
     try {
@@ -490,6 +853,208 @@ export const QuizView: React.FC<QuizViewProps> = ({
       });
     } catch {
       // fallback
+    }
+  };
+
+  const handlePauseAndSaveQuiz = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    if (autoAdvanceRef.current) clearTimeout(autoAdvanceRef.current);
+    sound.playTick();
+
+    if (phasedSession) {
+      let updated = { ...phasedSession, updatedAt: new Date().toISOString() };
+      if (quizPhase === 'learn') {
+        updated = {
+          ...updated,
+          phases: updated.phases.map((p, idx) =>
+            idx === updated.currentPhaseIndex
+              ? { ...p, studyTimeSec: (p.studyTimeSec || 0) + studyElapsedSec }
+              : p
+          )
+        };
+      } else if (quizPhase === 'running' && !isWrongPracticeMode) {
+        const elapsedSec = Math.max(0, Math.round((Date.now() - (quizStartedAtRef.current || Date.now())) / 1000));
+        updated = {
+          ...updated,
+          inPhaseQuestionIndex: currentIndex,
+          inPhaseScore: scoreRef.current,
+          inPhaseStreak: streakRef.current,
+          inPhaseMaxStreak: maxStreakRef.current,
+          inPhaseLives: lives,
+          inPhaseWrongAnswers: wrongAnswersRef.current,
+          inPhaseMatchedPairs: Array.from(matchedPairs),
+          inPhaseElapsedQuizSec: elapsedSec
+        };
+      } else {
+        updated = {
+          ...updated,
+          inPhaseQuestionIndex: undefined,
+          inPhaseScore: undefined,
+          inPhaseStreak: undefined,
+          inPhaseMaxStreak: undefined,
+          inPhaseLives: undefined,
+          inPhaseWrongAnswers: undefined,
+          inPhaseMatchedPairs: undefined,
+          inPhaseElapsedQuizSec: undefined
+        };
+      }
+      setPhasedSession(updated);
+      savePhasedSessionLocal(updated);
+      onSaveQuizProgress?.(serializePhasedSessionToProgressRecord(updated));
+      setQuizPhase('setup');
+      return;
+    }
+
+    const modeLabel = `${specialChallenge}:${mode}`;
+    const catsLabel = specialChallenge === 'series'
+      ? (selectedSeriesModel === '__all__' ? 'All Series' : selectedSeriesModel)
+      : (selectedCats.length > 0 ? selectedCats.join(', ') : 'All Categories');
+    const progress: QuizProgressRecord = {
+      id: savedQuizProgress?.id || `qp-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      mode: modeLabel,
+      categories: catsLabel,
+      totalQuestions: currentQuestions.length,
+      currentIndex,
+      score: scoreRef.current,
+      streak: streakRef.current,
+      snapshotsJson: JSON.stringify(currentQuestions),
+      stateJson: JSON.stringify({
+        specialChallenge,
+        mode,
+        pricePracticeTarget,
+        isSurvivalMode,
+        lives,
+        maxStreak: maxStreakRef.current,
+        timerDuration,
+        wrongAnswers: wrongAnswersRef.current,
+        matchedPairs: Array.from(matchedPairs),
+        startedAt: quizStartedAtRef.current || Date.now()
+      })
+    };
+    onSaveQuizProgress?.(progress);
+    setQuizPhase('setup');
+  };
+
+  const handleContinuePhasedLearning = (targetSession?: PhasedQuizSession | null) => {
+    const sess = targetSession || resumablePhasedSession;
+    if (!sess) return;
+
+    setSpecialChallenge(sess.specialChallenge);
+    setMode(sess.mode);
+    setPricePracticeTarget(sess.pricePracticeTarget);
+    setIsSurvivalMode(sess.isSurvivalMode);
+    setTimerDuration(sess.timerDuration);
+    setShuffleOrder(sess.shuffleOrder);
+    setPhasedSession(sess);
+    setIsWrongPracticeMode(false);
+    setQuizSetupError(null);
+
+    const activeIdx = Math.min(Math.max(0, sess.currentPhaseIndex), sess.phases.length - 1);
+    const activePhase = sess.phases[activeIdx];
+    if (!activePhase) return;
+
+    // If paused mid-quiz inside an active phase, resume at exact question & score
+    if (
+      sess.inPhaseQuestionIndex !== undefined &&
+      activePhase.status === 'in_progress' &&
+      activePhase.questions.length > 0
+    ) {
+      resetQuizRunState(activePhase.questions);
+      const qIdx = Math.min(sess.inPhaseQuestionIndex, activePhase.questions.length - 1);
+      const savedScore = sess.inPhaseScore || 0;
+      const savedStreak = sess.inPhaseStreak || 0;
+      const savedMaxStreak = sess.inPhaseMaxStreak || 0;
+      const savedWrong = Array.isArray(sess.inPhaseWrongAnswers) ? sess.inPhaseWrongAnswers : [];
+      scoreRef.current = savedScore;
+      streakRef.current = savedStreak;
+      maxStreakRef.current = savedMaxStreak;
+      wrongAnswersRef.current = savedWrong;
+      setCurrentIndex(qIdx);
+      setScore(savedScore);
+      setStreak(savedStreak);
+      setMaxStreak(savedMaxStreak);
+      setLives(typeof sess.inPhaseLives === 'number' ? sess.inPhaseLives : 3);
+      setWrongAnswers(savedWrong);
+      setMatchedPairs(new Set(Array.isArray(sess.inPhaseMatchedPairs) ? sess.inPhaseMatchedPairs : []));
+      quizStartedAtRef.current = Date.now() - ((sess.inPhaseElapsedQuizSec || 0) * 1000);
+      setQuizPhase('running');
+      sound.playVictory();
+      return;
+    }
+
+    // Otherwise if all phases completed, open Final Summary; else Study Preview on next incomplete phase
+    const nextIncompleteIdx = sess.phases.findIndex(p => p.status !== 'completed');
+    if (activePhase.status === 'completed' && nextIncompleteIdx === -1) {
+      setQuizPhase('final_summary');
+      sound.playVictory();
+      return;
+    }
+    const targetIdx = activePhase.status === 'completed'
+      ? nextIncompleteIdx
+      : activeIdx;
+    const chosenPhase = sess.phases[targetIdx] || activePhase;
+    const syncedSession: PhasedQuizSession = {
+      ...sess,
+      currentPhaseIndex: targetIdx,
+      phases: sess.phases.map((p, idx) =>
+        idx === targetIdx && p.status === 'not_started' ? { ...p, status: 'studying' } : p
+      )
+    };
+    setPhasedSession(syncedSession);
+    savePhasedSessionLocal(syncedSession);
+    setCurrentQuestions([...chosenPhase.questions]);
+    setStudyElapsedSec(chosenPhase.studyTimeSec || 0);
+    setQuizPhase('learn');
+    sound.playVictory();
+  };
+
+  const handleResumeSavedQuiz = () => {
+    if (resumablePhasedSession) {
+      handleContinuePhasedLearning(resumablePhasedSession);
+      return;
+    }
+    if (!savedQuizProgress) return;
+    try {
+      const parsedQuestions = JSON.parse(savedQuizProgress.snapshotsJson || '[]') as QuestionItem[];
+      if (!Array.isArray(parsedQuestions) || parsedQuestions.length === 0) {
+        setQuizSetupError('Saved quiz snapshot has no questions.');
+        return;
+      }
+      const parsedState = savedQuizProgress.stateJson ? JSON.parse(savedQuizProgress.stateJson) : {};
+      if (parsedState.specialChallenge) setSpecialChallenge(parsedState.specialChallenge);
+      if (parsedState.mode) setMode(parsedState.mode);
+      if (parsedState.pricePracticeTarget) setPricePracticeTarget(parsedState.pricePracticeTarget);
+      setIsSurvivalMode(Boolean(parsedState.isSurvivalMode));
+      setLives(typeof parsedState.lives === 'number' ? parsedState.lives : 3);
+      const savedMax = typeof parsedState.maxStreak === 'number' ? parsedState.maxStreak : 0;
+      maxStreakRef.current = savedMax;
+      setMaxStreak(savedMax);
+      if (typeof parsedState.timerDuration === 'number') setTimerDuration(parsedState.timerDuration);
+      const savedWrong = Array.isArray(parsedState.wrongAnswers) ? parsedState.wrongAnswers : [];
+      wrongAnswersRef.current = savedWrong;
+      setWrongAnswers(savedWrong);
+      setMatchedPairs(new Set(Array.isArray(parsedState.matchedPairs) ? parsedState.matchedPairs : []));
+      setCurrentQuestions(parsedQuestions);
+      setCurrentIndex(Math.min(savedQuizProgress.currentIndex || 0, parsedQuestions.length - 1));
+      const savedScore = savedQuizProgress.score || 0;
+      const savedStreak = savedQuizProgress.streak || 0;
+      scoreRef.current = savedScore;
+      streakRef.current = savedStreak;
+      setScore(savedScore);
+      setStreak(savedStreak);
+      setIsAnswered(false);
+      setSelectedOption(null);
+      setTypeInputValue('');
+      setFeedback(null);
+      quizStartedAtRef.current = typeof parsedState.startedAt === 'number' ? parsedState.startedAt : Date.now();
+      quizSavedResultRef.current = false;
+      setQuizSetupError(null);
+      setQuizPhase('running');
+      sound.playVictory();
+    } catch {
+      sound.playWrong();
+      setQuizSetupError('Could not restore saved quiz progress.');
     }
   };
 
@@ -687,7 +1252,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
       }
       const startIdx = Math.max(0, startRank - 1);
       pool = pool.slice(startIdx, startIdx + questionCount);
-    } else {
+    } else if (shuffleOrder) {
       pool = shuffleArray(pool);
     }
 
@@ -704,88 +1269,256 @@ export const QuizView: React.FC<QuizViewProps> = ({
         targetKind = 'salesPrice';
       }
 
+      // Freeze an immutable snapshot of part prices when building the quiz pool
+      const frozenPart: SparePartItem = { ...p };
       return {
-        id: p.id,
-        title: p.name,
-        subtitle: p.cat,
-        correctVal: getTargetPrice(p, targetKind),
+        id: frozenPart.id,
+        title: frozenPart.name,
+        subtitle: frozenPart.cat,
+        correctVal: getTargetPrice(frozenPart, targetKind),
         priceKind: targetKind,
-        rawItem: p,
-        breakdownStr: getBreakdown(p),
+        rawItem: frozenPart,
+        allThreeAnswers: {
+          d: frozenPart.d,
+          usd: frozenPart.usd,
+          salesPrice: frozenPart.salesPrice
+        },
+        breakdownStr: getBreakdown(frozenPart),
         assignedMode: (['mcq', 'type', 'truefalse'] as const)[Math.floor(Math.random() * 3)],
-        companyName: p.companyName,
-        shippingMethod: p.shippingMethod || 'air',
-        origin: p.origin || (p.cat && p.cat.includes('LCD') ? 'China' : 'Dubai')
+        companyName: frozenPart.companyName,
+        shippingMethod: frozenPart.shippingMethod || 'air',
+        origin: frozenPart.origin || (frozenPart.cat && frozenPart.cat.includes('LCD') ? 'China' : 'Dubai')
       };
     });
   };
 
   const handleStartQuiz = () => {
     if (selMode === 'custom' && customPickedIds.size === 0) {
-      alert("Please select at least one product using the checkboxes below before starting the quiz.");
+      sound.playWrong();
+      setQuizSetupError("Please select at least one product using the checkboxes below before starting the quiz.");
       return;
     }
     const rawPool = buildPool();
     if (rawPool.length === 0) {
-      alert("Please select at least one product category or model.");
+      sound.playWrong();
+      setQuizSetupError("Please select at least one product category or model.");
       return;
     }
+    setQuizSetupError(null);
 
-    const effectiveCount = isCustomCount ? (parseInt(customCountInput) || 20) : questionCount;
-    const randomizedPool = selMode === 'range' ? rawPool : shuffleArray(rawPool);
-    const selectedPool = randomizedPool.slice(0, effectiveCount);
-    setCurrentIndex(0);
-    setScore(0);
-    setStreak(0);
-    setWrongAnswers([]);
-    setLives(3);
-    setIsAnswered(false);
-    setSelectedOption(null);
-    setTypeInputValue('');
-    setMatchSelectedLeft(null);
-    setMatchedPairs(new Set());
-    setMatchFlashKey(null);
-    setFeedback(null);
+    const orderedPool = (selMode === 'range' || !shuffleOrder) ? rawPool : shuffleArray(rawPool);
+    const catsLabel = specialChallenge === 'compat'
+      ? 'Compatibility LCDs'
+      : specialChallenge === 'pricetracker'
+      ? `Price Tracker (${priceTrackerQuizFilter})`
+      : specialChallenge === 'series'
+      ? (selectedSeriesModel === '__all__' ? 'All Series' : selectedSeriesModel)
+      : (selMode === 'custom' ? `Custom Selection (${orderedPool.length})` : (selectedCats.length > 0 ? selectedCats.join(', ') : 'All Categories'));
 
-    if (flow === 'learn') {
-      const batches: QuestionItem[][] = [];
-      for (let i = 0; i < selectedPool.length; i += 5) {
-        batches.push(selectedPool.slice(i, i + 5));
-      }
-      setLearnBatches(batches);
-      setCurrentBatchIndex(0);
-      setCurrentQuestions(batches[0] || []);
-      setQuizPhase('learn');
-    } else {
-      setCurrentQuestions(selectedPool);
-      setQuizPhase('running');
-    }
+    const session = createPhasedSession({
+      questions: orderedPool,
+      phaseSize: effectivePhaseSize,
+      specialChallenge,
+      mode,
+      pricePracticeTarget,
+      isSurvivalMode,
+      timerDuration,
+      shuffleOrder,
+      categoriesLabel: catsLabel,
+      selectedCats
+    });
 
+    setPhasedSession(session);
+    savePhasedSessionLocal(session);
+    setIsWrongPracticeMode(false);
+    setStudyElapsedSec(0);
+    setMaxStreak(0);
+    maxStreakRef.current = 0;
+    resetQuizRunState(session.phases[0].questions);
+    // Mandatory Study Preview before Phase 01 — never auto-starts quiz
+    setQuizPhase('learn');
     sound.playTick();
   };
 
-  const handleRetryMistakes = () => {
-    if (wrongAnswers.length === 0) return;
-    const retryPool: QuestionItem[] = wrongAnswers.map(w => {
+  const handleStartStudyPhaseQuiz = () => {
+    if (!phasedSession) return;
+    const activeIdx = phasedSession.currentPhaseIndex;
+    const activePhase = phasedSession.phases[activeIdx];
+    if (!activePhase) return;
+
+    const updatedSession: PhasedQuizSession = {
+      ...phasedSession,
+      updatedAt: new Date().toISOString(),
+      inPhaseQuestionIndex: undefined,
+      inPhaseScore: undefined,
+      inPhaseStreak: undefined,
+      inPhaseWrongAnswers: undefined,
+      phases: phasedSession.phases.map((p, idx) =>
+        idx === activeIdx
+          ? {
+              ...p,
+              status: p.status === 'completed' ? 'completed' : 'in_progress',
+              studyTimeSec: (p.studyTimeSec || 0) + studyElapsedSec
+            }
+          : p
+      )
+    };
+    setPhasedSession(updatedSession);
+    savePhasedSessionLocal(updatedSession);
+    setStudyElapsedSec(0);
+    setIsWrongPracticeMode(false);
+    resetQuizRunState(activePhase.questions);
+    setQuizPhase('running');
+    sound.playTick();
+  };
+
+  const handleSelectPhaseForStudy = (targetIdx: number) => {
+    if (!phasedSession || targetIdx < 0 || targetIdx >= phasedSession.phases.length) return;
+    const prevIdx = phasedSession.currentPhaseIndex;
+    const updatedPhases = phasedSession.phases.map((p, idx) => {
+      let nextP = p;
+      if (idx === prevIdx && studyElapsedSec > 0) {
+        nextP = { ...nextP, studyTimeSec: (nextP.studyTimeSec || 0) + studyElapsedSec };
+      }
+      if (idx === targetIdx && nextP.status === 'not_started') {
+        nextP = { ...nextP, status: 'studying' };
+      }
+      return nextP;
+    });
+    const nextSession: PhasedQuizSession = {
+      ...phasedSession,
+      updatedAt: new Date().toISOString(),
+      currentPhaseIndex: targetIdx,
+      phases: updatedPhases
+    };
+    setPhasedSession(nextSession);
+    savePhasedSessionLocal(nextSession);
+    setStudyElapsedSec(0);
+    setCurrentQuestions([...updatedPhases[targetIdx].questions]);
+    setQuizPhase('learn');
+  };
+
+  const handleNextPhaseFromResult = () => {
+    if (!phasedSession) return;
+    const nextSequential = phasedSession.currentPhaseIndex + 1;
+    const nextIncomplete = phasedSession.phases.findIndex(
+      (p, idx) => idx !== phasedSession.currentPhaseIndex && p.status !== 'completed'
+    );
+    const targetIdx =
+      nextSequential < phasedSession.phases.length
+        ? nextSequential
+        : nextIncomplete !== -1
+        ? nextIncomplete
+        : -1;
+    if (targetIdx === -1) {
+      setQuizPhase('final_summary');
+      return;
+    }
+    handleSelectPhaseForStudy(targetIdx);
+  };
+
+  const handleTryAgainPhase = () => {
+    if (!phasedSession) return;
+    const idx = phasedSession.currentPhaseIndex;
+    const phase = phasedSession.phases[idx];
+    if (!phase) return;
+    // Open Study Preview of the EXACT same phase & exact same frozen questions
+    setIsWrongPracticeMode(false);
+    setStudyElapsedSec(0);
+    setCurrentQuestions([...phase.questions]);
+    setQuizPhase('learn');
+  };
+
+  const buildWrongPracticePool = (mistakes: PhaseWrongAnswer[], sourcePool: QuestionItem[]): QuestionItem[] => {
+    return mistakes.map((w, idx) => {
+      const exactFromSession = sourcePool.find(
+        (q) => (w.questionId && q.id === w.questionId) || q.title.toLowerCase() === w.title.toLowerCase()
+      );
+      if (exactFromSession) {
+        return { ...exactFromSession };
+      }
       const found = parts.find(p => p.name === w.title);
+      const snap = found ? { ...found } : parts[0];
       return {
-        id: `retry-${w.title}`,
+        id: w.questionId || `retry-${idx}-${w.title}`,
         title: w.title,
         correctVal: w.correct,
         priceKind: 'D',
-        rawItem: found || parts[0],
+        rawItem: snap,
         breakdownStr: w.breakdown,
-        companyName: w.companyName || found?.companyName,
-        shippingMethod: w.shippingMethod || found?.shippingMethod || 'air',
-        origin: w.origin || found?.origin || (found?.cat && found.cat.includes('LCD') ? 'China' : 'Dubai')
+        companyName: w.companyName || snap?.companyName,
+        shippingMethod: w.shippingMethod || snap?.shippingMethod || 'air',
+        origin: w.origin || snap?.origin || (snap?.cat && snap.cat.includes('LCD') ? 'China' : 'Dubai')
       };
     });
+  };
 
-    setCurrentQuestions(retryPool);
-    setWrongAnswers([]);
-    setCurrentIndex(0);
-    setScore(0);
-    setStreak(0);
+  const handlePracticeWrongFromPhase = () => {
+    if (!phasedSession || lastCompletedWrong.length === 0) return;
+    const activePhase = phasedSession.phases[phasedSession.currentPhaseIndex];
+    const retryPool = buildWrongPracticePool(lastCompletedWrong, activePhase?.questions || []);
+    setIsWrongPracticeMode(true);
+    setWrongPracticeReturnTo('result');
+    resetQuizRunState(retryPool);
+    setQuizPhase('running');
+    sound.playTick();
+  };
+
+  const handlePracticeAllWrongFromSummary = () => {
+    if (!phasedSession) return;
+    const stats = computePhasedSessionStats(phasedSession);
+    if (stats.allWrongAnswers.length === 0) return;
+    const allSessionQuestions = phasedSession.phases.flatMap(p => p.questions);
+    const retryPool = buildWrongPracticePool(stats.allWrongAnswers, allSessionQuestions);
+    setIsWrongPracticeMode(true);
+    setWrongPracticeReturnTo('final_summary');
+    resetQuizRunState(retryPool);
+    setQuizPhase('running');
+    sound.playTick();
+  };
+
+  const handleRestartAllPhases = () => {
+    if (!phasedSession) return;
+    const allQuestions = phasedSession.phases.flatMap(p => p.questions);
+    const restarted = createPhasedSession({
+      questions: allQuestions,
+      phaseSize: phasedSession.phaseSize,
+      specialChallenge: phasedSession.specialChallenge,
+      mode: phasedSession.mode,
+      pricePracticeTarget: phasedSession.pricePracticeTarget,
+      isSurvivalMode: phasedSession.isSurvivalMode,
+      timerDuration: phasedSession.timerDuration,
+      shuffleOrder: phasedSession.shuffleOrder,
+      categoriesLabel: phasedSession.categoriesLabel,
+      selectedCats: phasedSession.selectedCats
+    });
+    setPhasedSession(restarted);
+    savePhasedSessionLocal(restarted);
+    setIsWrongPracticeMode(false);
+    setStudyElapsedSec(0);
+    setMaxStreak(0);
+    maxStreakRef.current = 0;
+    resetQuizRunState(restarted.phases[0].questions);
+    setQuizPhase('learn');
+  };
+
+  const handleReturnToSetupFromFinal = () => {
+    savePhasedSessionLocal(null);
+    onClearQuizProgress?.();
+    setPhasedSession(null);
+    setIsWrongPracticeMode(false);
+    setQuizPhase('setup');
+  };
+
+  const handleRetryMistakes = () => {
+    const sourceWrong = lastCompletedWrong.length > 0 ? lastCompletedWrong : wrongAnswersRef.current;
+    if (sourceWrong.length === 0) return;
+    const sourcePool = phasedSession
+      ? phasedSession.phases.flatMap(p => p.questions)
+      : currentQuestions;
+    const retryPool = buildWrongPracticePool(sourceWrong, sourcePool);
+
+    resetQuizRunState(retryPool);
     setQuizPhase('running');
     sound.playTick();
   };
@@ -1073,13 +1806,170 @@ export const QuizView: React.FC<QuizViewProps> = ({
               </p>
             </div>
 
-            {maxStreak > 0 && (
-              <div className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-sm font-bold shrink-0">
-                <Trophy className="w-5 h-5 text-amber-400" />
-                <span>Best Streak: {maxStreak} In A Row</span>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {maxStreak > 0 && (
+                <div className="flex items-center gap-2 px-4 py-2 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs sm:text-sm font-bold">
+                  <Trophy className="w-4 h-4 text-amber-400" />
+                  <span>Best Streak: {maxStreak}</span>
+                </div>
+              )}
+              {quizHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => { sound.playTick(); setShowQuizHistory(prev => !prev); }}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-2xl border text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+                    showQuizHistory
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-400 font-bold'
+                      : 'bg-slate-900 border-slate-700 text-cyan-300 hover:border-cyan-500/60'
+                  }`}
+                >
+                  <History className="w-4 h-4" />
+                  <span>History ({quizHistory.length})</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Continue Learning / Resume Saved Phased Session Banner */}
+          {resumablePhasedSession && (() => {
+            const st = computePhasedSessionStats(resumablePhasedSession);
+            const currPhase = resumablePhasedSession.phases[resumablePhasedSession.currentPhaseIndex];
+            return (
+              <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-cyan-950/75 via-indigo-950/60 to-slate-900 border-2 border-cyan-500/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-400/40 flex items-center justify-center shrink-0">
+                    <Play className="w-5 h-5 text-cyan-300" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
+                      <span>Unfinished Phased Learning Session</span>
+                      <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 font-mono text-[11px] border border-cyan-500/40">
+                        Phase {String(currPhase?.phaseNumber || 1).padStart(2, '0')}/{String(st.totalPhases).padStart(2, '0')} · {st.completedQuestions}/{st.totalQuestions} Questions ({st.overallProgressPct}%)
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-300 mt-0.5 truncate">
+                      {resumablePhasedSession.categoriesLabel} · {st.completedPhases} of {st.totalPhases} Phases Done · Saved {new Date(resumablePhasedSession.updatedAt).toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleContinuePhasedLearning(resumablePhasedSession)}
+                    className="px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-1.5 cursor-pointer shadow-md"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>Continue Learning</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.playTick();
+                      setPhasedSession(null);
+                      savePhasedSessionLocal(null);
+                      onClearQuizProgress?.();
+                    }}
+                    className="px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/50 text-slate-300 hover:text-rose-200 font-semibold text-xs flex items-center gap-1 cursor-pointer"
+                    title="Discard saved learning session"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Discard</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Legacy Non-Phased Resume Banner Fallback */}
+          {!resumablePhasedSession && savedQuizProgress && (
+            <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-cyan-950/70 via-indigo-950/60 to-slate-900 border-2 border-cyan-500/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-400/40 flex items-center justify-center shrink-0">
+                  <Play className="w-5 h-5 text-cyan-300" />
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
+                    <span>Paused Quiz Session Ready</span>
+                    <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 font-mono text-[11px] border border-cyan-500/40">
+                      Question {(savedQuizProgress.currentIndex || 0) + 1} / {savedQuizProgress.totalQuestions} · Score {savedQuizProgress.score}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    {savedQuizProgress.categories || 'Catalog'} · Saved {new Date(savedQuizProgress.timestamp).toLocaleString()}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleResumeSavedQuiz}
+                  className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer shadow-md"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Resume Quiz</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    onClearQuizProgress?.();
+                  }}
+                  className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/50 text-slate-300 hover:text-rose-200 font-semibold text-xs flex items-center gap-1 cursor-pointer"
+                  title="Discard saved quiz progress"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Discard</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Recent Quiz History Drawer (Synced with QUIZ HISTORY tab) */}
+          {showQuizHistory && quizHistory.length > 0 && (
+            <div className="p-4 sm:p-5 rounded-2xl bg-[#070c18] border border-slate-700/80 space-y-3 animate-in fade-in duration-150">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-2">
+                  <History className="w-4 h-4 text-cyan-400" />
+                  <span>Recent Quiz History ({quizHistory.length} Sessions)</span>
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => setShowQuizHistory(false)}
+                  className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="overflow-x-auto max-h-56 rounded-xl border border-slate-800">
+                <table className="w-full text-left text-xs font-mono">
+                  <thead className="sticky top-0 bg-slate-900 text-slate-400 uppercase text-[10px] border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Mode</th>
+                      <th className="py-2 px-3">Categories</th>
+                      <th className="py-2 px-3 text-right">Score</th>
+                      <th className="py-2 px-3 text-right">Accuracy</th>
+                      <th className="py-2 px-3 text-right">Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                    {quizHistory.slice(0, 20).map(h => (
+                      <tr key={h.id} className="hover:bg-slate-900/50">
+                        <td className="py-2 px-3 whitespace-nowrap text-slate-400">{new Date(h.timestamp).toLocaleDateString()}</td>
+                        <td className="py-2 px-3 font-sans font-semibold text-cyan-300">{h.mode}</td>
+                        <td className="py-2 px-3 font-sans text-slate-300 max-w-[180px] truncate">{h.categories}</td>
+                        <td className="py-2 px-3 text-right font-bold text-emerald-400">{h.score}/{h.total}</td>
+                        <td className="py-2 px-3 text-right font-bold text-cyan-300">{h.accuracy}%</td>
+                        <td className="py-2 px-3 text-right text-slate-400">{h.durationSec}s</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* STEP 1: SELECT WHAT TO PRACTICE - 500 Medium labels, 600 SemiBold options, 700 Bold figures */}
           <div className="space-y-3">
@@ -1364,51 +2254,206 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
                 {/* Expandable Price History Records Table */}
                 {showPriceTrackerHistory && (
-                  <div className="pt-2 animate-in fade-in duration-150 space-y-2">
+                  <div className="pt-2 animate-in fade-in duration-150 space-y-2.5">
+                    {/* Table Filter Bar: Selected/Unselected, Product Name, New Price Min/Max */}
+                    <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">
+                        <div className="relative flex-1 min-w-[170px] max-w-xs">
+                          <Search className="w-3.5 h-3.5 text-cyan-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={historySearch}
+                            onChange={(e) => setHistorySearch(e.target.value)}
+                            placeholder="Filter product name..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-950 border border-slate-700 focus:border-cyan-400 rounded-lg text-white placeholder-slate-500 outline-none"
+                          />
+                        </div>
+
+                        <div className="flex items-center p-0.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px]">
+                          {([
+                            { id: 'all', label: `All (${(priceChanges || []).length})` },
+                            { id: 'selected', label: `Selected (${historySelectedIds.size})` },
+                            { id: 'unselected', label: 'Unselected' }
+                          ] as const).map(opt => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => {
+                                sound.playTick();
+                                setHistorySelectionFilter(opt.id);
+                              }}
+                              className={`px-2 py-1 rounded-md font-semibold transition-all cursor-pointer ${
+                                historySelectionFilter === opt.id
+                                  ? 'bg-cyan-500 text-slate-950 font-bold'
+                                  : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="text-[11px] text-slate-400 font-semibold">Price D:</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={historyPriceMin}
+                          onChange={(e) => setHistoryPriceMin(e.target.value)}
+                          placeholder="Min"
+                          className="w-16 px-2 py-1 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-white placeholder-slate-500 outline-none focus:border-cyan-400"
+                        />
+                        <span className="text-slate-500">–</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={historyPriceMax}
+                          onChange={(e) => setHistoryPriceMax(e.target.value)}
+                          placeholder="Max"
+                          className="w-16 px-2 py-1 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-white placeholder-slate-500 outline-none focus:border-cyan-400"
+                        />
+                        {(historySearch || historySelectionFilter !== 'all' || historyPriceMin || historyPriceMax || historySortField !== 'default') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHistorySearch('');
+                              setHistorySelectionFilter('all');
+                              setHistoryPriceMin('');
+                              setHistoryPriceMax('');
+                              setHistorySortField('default');
+                            }}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
                     <div className="overflow-x-auto rounded-xl border border-slate-800 max-h-72">
-                      <table className="w-full text-left text-xs font-sans">
-                        <thead className="bg-slate-900 text-slate-400 uppercase text-[10px] font-bold border-b border-slate-800">
+                      <table className="min-w-[700px] w-full text-left text-xs font-sans">
+                        <thead className="sticky top-0 bg-slate-900 text-slate-400 uppercase text-[10px] font-bold border-b border-slate-800 z-10">
                           <tr>
+                            <th className="py-2.5 px-3 w-10 text-center">
+                              <input
+                                type="checkbox"
+                                checked={filteredPriceHistory.length > 0 && filteredPriceHistory.every(r => historySelectedIds.has(r.id))}
+                                onChange={(e) => {
+                                  sound.playTick();
+                                  setHistorySelectedIds(prev => {
+                                    const next = new Set(prev);
+                                    if (e.target.checked) {
+                                      filteredPriceHistory.forEach(r => next.add(r.id));
+                                    } else {
+                                      filteredPriceHistory.forEach(r => next.delete(r.id));
+                                    }
+                                    return next;
+                                  });
+                                }}
+                                className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                                title="Select or unselect all listed records"
+                              />
+                            </th>
                             <th className="py-2.5 px-3">Type</th>
-                            <th className="py-2.5 px-3">Product Name</th>
+                            <th
+                              onClick={() => toggleHistorySort('name')}
+                              className="py-2.5 px-3 cursor-pointer hover:text-cyan-300 select-none"
+                            >
+                              <span className="inline-flex items-center gap-1">
+                                Product Name
+                                {historySortField === 'name' ? (historySortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                              </span>
+                            </th>
                             <th className="py-2.5 px-3">Category</th>
-                            <th className="py-2.5 px-3 text-right">Old Price</th>
-                            <th className="py-2.5 px-3 text-right">New Price</th>
-                            <th className="py-2.5 px-3 text-right">Difference</th>
-                            <th className="py-2.5 px-3 text-right">Date</th>
+                            <th
+                              onClick={() => toggleHistorySort('oldD')}
+                              className="py-2.5 px-3 text-right cursor-pointer hover:text-cyan-300 select-none"
+                            >
+                              <span className="inline-flex items-center justify-end gap-1">
+                                Old Price
+                                {historySortField === 'oldD' ? (historySortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                              </span>
+                            </th>
+                            <th
+                              onClick={() => toggleHistorySort('newD')}
+                              className="py-2.5 px-3 text-right cursor-pointer hover:text-cyan-300 select-none"
+                            >
+                              <span className="inline-flex items-center justify-end gap-1">
+                                New Price
+                                {historySortField === 'newD' ? (historySortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                              </span>
+                            </th>
+                            <th
+                              onClick={() => toggleHistorySort('deltaD')}
+                              className="py-2.5 px-3 text-right cursor-pointer hover:text-cyan-300 select-none"
+                            >
+                              <span className="inline-flex items-center justify-end gap-1">
+                                Difference
+                                {historySortField === 'deltaD' ? (historySortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                              </span>
+                            </th>
+                            <th
+                              onClick={() => toggleHistorySort('date')}
+                              className="py-2.5 px-3 text-right cursor-pointer hover:text-cyan-300 select-none"
+                            >
+                              <span className="inline-flex items-center justify-end gap-1">
+                                Date
+                                {historySortField === 'date' ? (historySortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                              </span>
+                            </th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/60 font-mono">
-                          {(priceChanges || []).length === 0 ? (
+                          {filteredPriceHistory.length === 0 ? (
                             <tr>
-                              <td colSpan={7} className="py-4 text-center text-slate-500 font-sans">
-                                No price changes recorded yet. You can log changes in Catalog or Add Part.
+                              <td colSpan={8} className="py-4 text-center text-slate-500 font-sans">
+                                No matching price change records found.
                               </td>
                             </tr>
                           ) : (
-                            (priceChanges || []).map(r => (
-                              <tr key={r.id} className="hover:bg-slate-900/50">
-                                <td className="py-2 px-3 whitespace-nowrap font-sans font-semibold">
-                                  <span className={`px-2 py-0.5 rounded text-[10px] ${
-                                    r.type === 'increase'
-                                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                                      : r.type === 'decrease'
-                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                      : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                                  }`}>
-                                    {r.type === 'increase' ? 'Up 📈' : r.type === 'decrease' ? 'Down 📉' : 'New 📦'}
-                                  </span>
-                                </td>
-                                <td className="py-2 px-3 font-sans font-medium text-white whitespace-nowrap">{r.name}</td>
-                                <td className="py-2 px-3 font-sans text-slate-400 text-[11px] whitespace-nowrap">{r.cat}</td>
-                                <td className="py-2 px-3 text-right text-slate-400">{r.type === 'new' ? '—' : `${fmt(r.oldD)} D`}</td>
-                                <td className="py-2 px-3 text-right font-bold text-cyan-300">{fmt(r.newD)} D</td>
-                                <td className={`py-2 px-3 text-right font-bold ${r.deltaD > 0 ? 'text-amber-400' : (r.type === 'new' ? 'text-cyan-400' : 'text-emerald-400')}`}>
-                                  {r.type === 'new' ? 'New' : `${r.deltaD > 0 ? '+' : ''}${fmt(r.deltaD)} D`}
-                                </td>
-                                <td className="py-2 px-3 text-right text-slate-500 text-[11px] whitespace-nowrap">{r.date}</td>
-                              </tr>
-                            ))
+                            filteredPriceHistory.map(r => {
+                              const isSel = historySelectedIds.has(r.id);
+                              return (
+                                <tr key={r.id} className={isSel ? 'bg-cyan-500/10 hover:bg-cyan-500/15' : 'hover:bg-slate-900/50'}>
+                                  <td className="py-2 px-3 text-center">
+                                    <input
+                                      type="checkbox"
+                                      checked={isSel}
+                                      onChange={() => {
+                                        sound.playTick();
+                                        setHistorySelectedIds(prev => {
+                                          const next = new Set(prev);
+                                          if (next.has(r.id)) next.delete(r.id);
+                                          else next.add(r.id);
+                                          return next;
+                                        });
+                                      }}
+                                      className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                                    />
+                                  </td>
+                                  <td className="py-2 px-3 whitespace-nowrap font-sans font-semibold">
+                                    <span className={`px-2 py-0.5 rounded text-[10px] ${
+                                      r.type === 'increase'
+                                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                        : r.type === 'decrease'
+                                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                        : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                                    }`}>
+                                      {r.type === 'increase' ? 'Up 📈' : r.type === 'decrease' ? 'Down 📉' : 'New 📦'}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 font-sans font-medium text-white whitespace-nowrap">{r.name}</td>
+                                  <td className="py-2 px-3 font-sans text-slate-400 text-[11px] whitespace-nowrap">{r.cat}</td>
+                                  <td className="py-2 px-3 text-right text-slate-400">{r.type === 'new' ? '—' : `${fmt(r.oldD)} D`}</td>
+                                  <td className="py-2 px-3 text-right font-bold text-cyan-300">{fmt(r.newD)} D</td>
+                                  <td className={`py-2 px-3 text-right font-bold ${r.deltaD > 0 ? 'text-amber-400' : (r.type === 'new' ? 'text-cyan-400' : 'text-emerald-400')}`}>
+                                    {r.type === 'new' ? 'New' : `${r.deltaD > 0 ? '+' : ''}${fmt(r.deltaD)} D`}
+                                  </td>
+                                  <td className="py-2 px-3 text-right text-slate-500 text-[11px] whitespace-nowrap">{r.date}</td>
+                                </tr>
+                              );
+                            })
                           )}
                         </tbody>
                       </table>
@@ -1693,29 +2738,29 @@ export const QuizView: React.FC<QuizViewProps> = ({
             )}
           </div>
 
-          {/* STEP 4: QUESTION COUNT & TIMER */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-800">
-            <div>
-              <div className="flex items-center justify-between mb-2">
+          {/* STEP 4: DYNAMIC QUIZ PHASE SELECTION, ORDER & TIMER */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 pt-4 border-t border-slate-800">
+            <div className="lg:col-span-1">
+              <div className="flex items-center justify-between gap-2 mb-2">
                 <label className="block text-xs font-medium uppercase tracking-wider text-slate-300">
-                  Questions Limit
+                  4. Questions Per Phase
                 </label>
                 <span className="text-xs font-mono font-bold text-cyan-400 bg-cyan-950/60 px-2 py-0.5 rounded-lg border border-cyan-800/60">
-                  {isCustomCount ? `${customCountInput || 0} Questions (Custom)` : `${questionCount} Questions`}
+                  {availablePoolCount} Available
                 </span>
               </div>
               <div className="grid grid-cols-5 gap-1.5">
-                {[10, 20, 30, 100].map(cnt => (
+                {[5, 10, 15, 20, 25, 30, 40, 50].map(cnt => (
                   <button
                     key={cnt}
                     type="button"
                     onClick={() => {
                       sound.playTick();
-                      setIsCustomCount(false);
-                      setQuestionCount(cnt);
+                      setPhaseSizeMode('preset');
+                      setPhaseSizePreset(cnt);
                     }}
                     className={`py-2 px-1 rounded-xl text-xs sm:text-sm font-semibold border transition-all cursor-pointer text-center ${
-                      !isCustomCount && questionCount === cnt
+                      phaseSizeMode === 'preset' && phaseSizePreset === cnt
                         ? 'bg-cyan-500 text-slate-950 border-cyan-400 font-bold shadow-md ring-1 ring-cyan-300'
                         : 'bg-[#070c18] border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
                     }`}
@@ -1727,36 +2772,85 @@ export const QuizView: React.FC<QuizViewProps> = ({
                   type="button"
                   onClick={() => {
                     sound.playTick();
-                    setIsCustomCount(true);
+                    setPhaseSizeMode('custom');
                   }}
-                  className={`py-2 px-1 rounded-xl text-xs sm:text-sm font-semibold border transition-all cursor-pointer text-center ${
-                    isCustomCount
+                  className={`py-2 px-1 rounded-xl text-xs font-semibold border transition-all cursor-pointer text-center ${
+                    phaseSizeMode === 'custom'
                       ? 'bg-cyan-500 text-slate-950 border-cyan-400 font-bold shadow-md ring-1 ring-cyan-300'
                       : 'bg-[#070c18] border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
                   }`}
                 >
                   Custom
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    setPhaseSizeMode('all');
+                  }}
+                  className={`py-2 px-1 rounded-xl text-xs font-semibold border transition-all cursor-pointer text-center ${
+                    phaseSizeMode === 'all'
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-400 font-bold shadow-md ring-1 ring-cyan-300'
+                      : 'bg-[#070c18] border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
+                  }`}
+                >
+                  All
+                </button>
               </div>
 
-              {isCustomCount && (
+              {phaseSizeMode === 'custom' && (
                 <div className="mt-2.5 flex items-center gap-2 animate-in slide-in-from-top-1">
                   <input
                     type="number"
                     min="1"
-                    max={parts.length || 584}
-                    value={customCountInput}
-                    onChange={(e) => setCustomCountInput(e.target.value)}
-                    placeholder="e.g. 15 or 45"
+                    max={Math.max(1, availablePoolCount || 500)}
+                    value={phaseCustomInput}
+                    onChange={(e) => setPhaseCustomInput(e.target.value)}
+                    placeholder="e.g. 12"
                     className="w-full bg-[#070c18] border border-cyan-500 rounded-xl px-3 py-1.5 text-xs sm:text-sm font-mono font-bold text-white focus:outline-none ring-1 ring-cyan-400"
                   />
-                  <span className="text-xs text-cyan-300 font-semibold shrink-0">custom count</span>
+                  <span className="text-xs text-cyan-300 font-semibold shrink-0">per phase</span>
                 </div>
               )}
 
-              <p className="text-[11px] text-slate-400 mt-1.5">
-                Practice 10, 20, 30, 100, or your own custom number of questions.
-              </p>
+              {/* Dynamic Phase Plan Preview */}
+              <div className="mt-2.5 p-2.5 rounded-xl bg-[#070c18] border border-cyan-800/50 space-y-1 text-xs">
+                <div className="flex items-center justify-between font-mono">
+                  <span className="text-slate-400 font-sans">Phase Plan:</span>
+                  <span className="font-bold text-cyan-300">
+                    {previewPhaseStats.phaseCount} {previewPhaseStats.phaseCount === 1 ? 'Phase' : 'Phases'}
+                    {effectivePhaseSize === 'all' ? ' (All Questions)' : ` (${effectivePhaseSize}/phase)`}
+                  </span>
+                </div>
+                {previewPhaseStats.ranges.length > 0 && (
+                  <div className="text-[11px] font-mono text-slate-400 truncate">
+                    {previewPhaseStats.ranges.slice(0, 4).map(r => `P${String(r.num).padStart(2, '0')}: ${r.start}-${r.end}`).join(' · ')}
+                    {previewPhaseStats.ranges.length > 4 ? ` · ... P${String(previewPhaseStats.ranges.length).padStart(2, '0')}: ${previewPhaseStats.ranges[previewPhaseStats.ranges.length - 1].start}-${previewPhaseStats.ranges[previewPhaseStats.ranges.length - 1].end}` : ''}
+                  </div>
+                )}
+              </div>
+
+              {/* Question Order: Sequential (Default) vs Shuffle */}
+              <div className="mt-2.5 flex items-center justify-between gap-2 p-2 rounded-xl bg-[#070c18] border border-slate-800">
+                <span className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
+                  <Shuffle className={`w-3.5 h-3.5 ${shuffleOrder ? 'text-cyan-400' : 'text-slate-500'}`} />
+                  <span>Order: {shuffleOrder ? 'Shuffled' : 'Sequential'}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    setShuffleOrder(prev => !prev);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                    shuffleOrder
+                      ? 'bg-cyan-500 text-slate-950 border-cyan-400'
+                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {shuffleOrder ? 'Shuffle ON' : 'Shuffle OFF'}
+                </button>
+              </div>
             </div>
 
             <div>
@@ -1788,17 +2882,23 @@ export const QuizView: React.FC<QuizViewProps> = ({
                 ))}
               </div>
               <p className="text-[11px] text-slate-400 mt-1.5">
-                Per-question countdown: 20s, 25s, or 30s.
+                Study Preview opens first with unlimited time before every phase quiz starts.
               </p>
             </div>
 
-            <div className="flex items-end">
+            <div className="flex flex-col justify-end gap-2">
+              {quizSetupError && (
+                <div className="p-2.5 rounded-xl bg-rose-950/70 border border-rose-500/50 text-rose-200 text-xs font-semibold">
+                  {quizSetupError}
+                </div>
+              )}
               <button
                 type="button"
                 onClick={handleStartQuiz}
                 className="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-cyan-500 via-indigo-600 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 active:scale-95 text-white font-semibold text-base sm:text-lg shadow-xl shadow-cyan-950/60 transition-all flex items-center justify-center gap-3 cursor-pointer"
               >
-                <span>Start Practice Quiz</span>
+                <BookOpen className="w-5 h-5" />
+                <span>Start Phase 01 Study &amp; Quiz</span>
                 <ArrowRight className="w-5 h-5 stroke-[2.5]" />
               </button>
             </div>
@@ -1890,6 +2990,72 @@ export const QuizView: React.FC<QuizViewProps> = ({
             </div>
           </div>
 
+          {/* Table Filter Controls: Selected / Unselected, Price D Min-Max, Sort */}
+          <div className="p-3 rounded-2xl bg-slate-950/70 border border-emerald-500/25 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center p-0.5 bg-slate-900 border border-slate-700/80 rounded-xl text-xs">
+                {([
+                  { id: 'all', label: 'All Rows' },
+                  { id: 'selected', label: `Selected (${customPickedIds.size})` },
+                  { id: 'unselected', label: 'Unselected' }
+                ] as const).map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      sound.playTick();
+                      setPreviewSelectionFilter(opt.id);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg font-semibold transition-all cursor-pointer ${
+                      previewSelectionFilter === opt.id
+                        ? 'bg-emerald-500 text-slate-950 font-bold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-[11px] font-semibold text-slate-400">Price D:</span>
+              <input
+                type="number"
+                step="0.1"
+                value={previewPriceMin}
+                onChange={(e) => setPreviewPriceMin(e.target.value)}
+                placeholder="Min D"
+                className="w-20 px-2.5 py-1.5 bg-slate-900 border border-slate-700 focus:border-emerald-400 rounded-xl text-xs font-mono text-white placeholder-slate-500 outline-none"
+              />
+              <span className="text-slate-500">–</span>
+              <input
+                type="number"
+                step="0.1"
+                value={previewPriceMax}
+                onChange={(e) => setPreviewPriceMax(e.target.value)}
+                placeholder="Max D"
+                className="w-20 px-2.5 py-1.5 bg-slate-900 border border-slate-700 focus:border-emerald-400 rounded-xl text-xs font-mono text-white placeholder-slate-500 outline-none"
+              />
+              {(previewSelectionFilter !== 'all' || previewPriceMin || previewPriceMax || previewSortField !== 'default' || previewSearch) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    setPreviewSelectionFilter('all');
+                    setPreviewPriceMin('');
+                    setPreviewPriceMax('');
+                    setPreviewSortField('default');
+                    setPreviewSearch('');
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-semibold text-xs cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Product Items Table */}
           {categoryProducts.length === 0 ? (
             <div className="py-12 text-center text-slate-400 space-y-2">
@@ -1898,23 +3064,113 @@ export const QuizView: React.FC<QuizViewProps> = ({
             </div>
           ) : (
             <div className="overflow-x-auto rounded-2xl border border-emerald-500/30 bg-slate-950/70">
-              <table className="w-full text-left text-xs sm:text-sm">
+              <table className="min-w-[780px] w-full text-left text-xs sm:text-sm">
                 <thead className="bg-[#0b1c1e] text-slate-300 uppercase tracking-wider text-[11px] font-semibold border-b border-emerald-500/30">
                   <tr>
-                    <th className="py-3 px-4">#</th>
-                    <th className="py-3 px-4">Product Name</th>
-                    <th className="py-3 px-4">Category</th>
-                    <th className="py-3 px-4 text-right">Price D (AED)</th>
-                    <th className="py-3 px-4 text-right">Yuan (¥)</th>
-                    <th className="py-3 px-4 text-right">USD+ (Cost)</th>
-                    <th className="py-3 px-4 text-right">Sales $ (Retail)</th>
+                    <th className="py-3 px-3 w-12">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={categoryProducts.length > 0 && categoryProducts.every(p => customPickedIds.has(p.id))}
+                          onChange={(e) => {
+                            sound.playTick();
+                            setSelMode('custom');
+                            setCustomPickedIds(prev => {
+                              const next = new Set(prev);
+                              if (e.target.checked) {
+                                categoryProducts.forEach(p => next.add(p.id));
+                              } else {
+                                categoryProducts.forEach(p => next.delete(p.id));
+                              }
+                              return next;
+                            });
+                          }}
+                          className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                          title="Select / Unselect all visible rows"
+                        />
+                        <span>#</span>
+                      </div>
+                    </th>
+                    <th
+                      onClick={() => togglePreviewSort('name')}
+                      className="py-3 px-4 cursor-pointer hover:text-emerald-300 select-none"
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        Product Name
+                        {previewSortField === 'name' ? (previewSortDir === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-emerald-400" /> : <ArrowDown className="w-3.5 h-3.5 text-emerald-400" />) : <ArrowUpDown className="w-3.5 h-3.5 opacity-40" />}
+                      </span>
+                    </th>
+                    <th
+                      onClick={() => togglePreviewSort('cat')}
+                      className="py-3 px-4 cursor-pointer hover:text-emerald-300 select-none"
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        Category
+                        {previewSortField === 'cat' ? (previewSortDir === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-emerald-400" /> : <ArrowDown className="w-3.5 h-3.5 text-emerald-400" />) : <ArrowUpDown className="w-3.5 h-3.5 opacity-40" />}
+                      </span>
+                    </th>
+                    <th
+                      onClick={() => togglePreviewSort('d')}
+                      className="py-3 px-4 text-right cursor-pointer hover:text-emerald-300 select-none"
+                    >
+                      <span className="inline-flex items-center justify-end gap-1">
+                        Price D (AED)
+                        {previewSortField === 'd' ? (previewSortDir === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-emerald-400" /> : <ArrowDown className="w-3.5 h-3.5 text-emerald-400" />) : <ArrowUpDown className="w-3.5 h-3.5 opacity-40" />}
+                      </span>
+                    </th>
+                    <th
+                      onClick={() => togglePreviewSort('yuan')}
+                      className="py-3 px-4 text-right cursor-pointer hover:text-emerald-300 select-none"
+                    >
+                      <span className="inline-flex items-center justify-end gap-1">
+                        Yuan (¥)
+                        {previewSortField === 'yuan' ? (previewSortDir === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-emerald-400" /> : <ArrowDown className="w-3.5 h-3.5 text-emerald-400" />) : <ArrowUpDown className="w-3.5 h-3.5 opacity-40" />}
+                      </span>
+                    </th>
+                    <th
+                      onClick={() => togglePreviewSort('usd')}
+                      className="py-3 px-4 text-right cursor-pointer hover:text-emerald-300 select-none"
+                    >
+                      <span className="inline-flex items-center justify-end gap-1">
+                        USD+ (Cost)
+                        {previewSortField === 'usd' ? (previewSortDir === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-emerald-400" /> : <ArrowDown className="w-3.5 h-3.5 text-emerald-400" />) : <ArrowUpDown className="w-3.5 h-3.5 opacity-40" />}
+                      </span>
+                    </th>
+                    <th
+                      onClick={() => togglePreviewSort('salesPrice')}
+                      className="py-3 px-4 text-right cursor-pointer hover:text-emerald-300 select-none"
+                    >
+                      <span className="inline-flex items-center justify-end gap-1">
+                        Sales $ (Retail)
+                        {previewSortField === 'salesPrice' ? (previewSortDir === 'asc' ? <ArrowUp className="w-3.5 h-3.5 text-emerald-400" /> : <ArrowDown className="w-3.5 h-3.5 text-emerald-400" />) : <ArrowUpDown className="w-3.5 h-3.5 opacity-40" />}
+                      </span>
+                    </th>
                     <th className="py-3 px-4 text-center">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/80 font-mono">
                   {categoryProducts.map((p, idx) => (
-                    <tr key={p.id} className="hover:bg-emerald-500/10 transition-colors border-b border-slate-800/80">
-                      <td className="py-3 px-4 text-slate-500 text-xs border-b border-slate-800/80">{idx + 1}</td>
+                    <tr key={p.id} className={`transition-colors border-b border-slate-800/80 ${customPickedIds.has(p.id) ? 'bg-cyan-500/10 hover:bg-cyan-500/15' : 'hover:bg-emerald-500/10'}`}>
+                      <td className="py-3 px-3 text-slate-500 text-xs border-b border-slate-800/80">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={customPickedIds.has(p.id)}
+                            onChange={() => {
+                              sound.playTick();
+                              setSelMode('custom');
+                              setCustomPickedIds(prev => {
+                                const next = new Set(prev);
+                                if (next.has(p.id)) next.delete(p.id);
+                                else next.add(p.id);
+                                return next;
+                              });
+                            }}
+                            className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                          />
+                          <span>{idx + 1}</span>
+                        </div>
+                      </td>
                       <td className="py-3 px-4 font-sans font-semibold text-white whitespace-nowrap border-b border-slate-800/80">{p.name}</td>
                       <td className="py-3 px-4 font-sans text-slate-400 text-xs whitespace-nowrap border-b border-slate-800/80">{p.cat}</td>
                       <td className="py-3 px-4 text-right font-bold text-cyan-400 border-b border-slate-800/80">{fmt(p.d)} D</td>
@@ -1972,23 +3228,53 @@ export const QuizView: React.FC<QuizViewProps> = ({
         </div>
       )}
 
+      {/* ================= MANDATORY STUDY PREVIEW SCREEN ================= */}
+      {quizPhase === 'learn' && phasedSession && phasedSession.phases[phasedSession.currentPhaseIndex] && (
+        <StudyPreviewScreen
+          session={phasedSession}
+          activePhase={phasedSession.phases[phasedSession.currentPhaseIndex]}
+          studyElapsedSec={studyElapsedSec}
+          pricePracticeTarget={phasedSession.pricePracticeTarget}
+          onStartQuizPhase={handleStartStudyPhaseQuiz}
+          onSelectPhaseForStudy={handleSelectPhaseForStudy}
+          onPreviousPhase={() => handleSelectPhaseForStudy(phasedSession.currentPhaseIndex - 1)}
+          onSaveAndPause={handlePauseAndSaveQuiz}
+          onBackToSetup={() => {
+            if (phasedSession) savePhasedSessionLocal(phasedSession);
+            setQuizPhase('setup');
+          }}
+        />
+      )}
+
       {/* ================= PHASE 2: RUNNING QUIZ ================= */}
       {quizPhase === 'running' && currentQuestions[currentIndex] && (
         <div className="bg-[#0b111e] border-2 border-slate-700/80 rounded-3xl p-6 sm:p-10 lg:p-12 shadow-2xl space-y-8 w-full">
           
           {/* Top Status Row with Progress & Speed Timer */}
           <div className="space-y-3 pb-6 border-b border-slate-800">
-            <div className="flex items-center justify-between gap-4">
-              {/* Question Progress Indicator */}
-              <div className="flex items-center gap-3">
-                <span className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-400">Question</span>
-                <span className="font-mono font-bold text-xl sm:text-2xl text-cyan-400">
-                  {currentIndex + 1}
-                </span>
-                <span className="text-slate-500 font-mono text-base sm:text-lg">/</span>
-                <span className="font-mono text-slate-400 font-medium text-base sm:text-lg">
-                  {currentQuestions.length}
-                </span>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Question & Phase Progress Indicator */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                {isWrongPracticeMode ? (
+                  <span className="px-2.5 py-1 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
+                    Practice Wrong Answers Only
+                  </span>
+                ) : phasedSession && phasedSession.phases[phasedSession.currentPhaseIndex] ? (
+                  <span className="px-2.5 py-1 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 font-mono text-xs font-bold">
+                    Phase {String(phasedSession.phases[phasedSession.currentPhaseIndex].phaseNumber).padStart(2, '0')}/{String(phasedSession.phases.length).padStart(2, '0')} · Q{phasedSession.phases[phasedSession.currentPhaseIndex].startNumber}–{phasedSession.phases[phasedSession.currentPhaseIndex].endNumber}
+                  </span>
+                ) : null}
+
+                <div className="flex items-center gap-2">
+                  <span className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-400">Question</span>
+                  <span className="font-mono font-bold text-xl sm:text-2xl text-cyan-400">
+                    {currentIndex + 1}
+                  </span>
+                  <span className="text-slate-500 font-mono text-base sm:text-lg">/</span>
+                  <span className="font-mono text-slate-400 font-medium text-base sm:text-lg">
+                    {currentQuestions.length}
+                  </span>
+                </div>
               </div>
 
               {/* Speed Timer Countdown */}
@@ -2026,6 +3312,16 @@ export const QuizView: React.FC<QuizViewProps> = ({
                 <span className="font-mono text-xs sm:text-sm font-bold text-emerald-400 bg-emerald-950/40 px-3 py-1 rounded-xl border border-emerald-900/40">
                   Score: {score}
                 </span>
+
+                <button
+                  type="button"
+                  onClick={handlePauseAndSaveQuiz}
+                  className="px-2.5 py-2 rounded-xl bg-cyan-950/70 hover:bg-cyan-900 border border-cyan-700/60 text-cyan-300 hover:text-white text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                  title="Save & Pause Quiz (Resume Later)"
+                >
+                  <Pause className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Save & Pause</span>
+                </button>
 
                 <button
                   type="button"
@@ -2517,108 +3813,125 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
       {/* ================= PHASE 3: RESULTS SCREEN ================= */}
       {quizPhase === 'result' && (
-        <div className="bg-[#0b111e] border border-slate-800 rounded-3xl p-6 sm:p-10 shadow-2xl max-w-4xl mx-auto space-y-7 text-center">
-          <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-amber-500 to-yellow-300 mx-auto flex items-center justify-center shadow-2xl shadow-amber-500/40">
-            <Trophy className="w-10 h-10 text-slate-950" />
-          </div>
-
-          <div>
-            <h2 className="text-3xl sm:text-4xl font-bold text-white">Quiz Completed!</h2>
-            <p className="text-slate-400 text-sm sm:text-base font-normal mt-1">Here is your memorization breakdown:</p>
-          </div>
-
-          {/* Score Cards - 700 Bold figures */}
-          <div className="grid grid-cols-3 gap-3 sm:gap-4 max-w-lg mx-auto font-mono">
-            <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
-              <span className="text-xs text-slate-400 block font-sans font-normal">Score</span>
-              <span className="text-2xl sm:text-3xl font-bold text-emerald-400">{score}</span>
+        isWrongPracticeMode ? (
+          <div className="bg-[#0b111e] border border-amber-500/40 rounded-3xl p-6 sm:p-10 shadow-2xl max-w-4xl mx-auto space-y-6 text-center">
+            <div className="w-16 h-16 rounded-2xl bg-amber-500/20 border border-amber-500/40 mx-auto flex items-center justify-center">
+              <Sparkles className="w-8 h-8 text-amber-300" />
             </div>
-            <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
-              <span className="text-xs text-slate-400 block font-sans font-normal">Accuracy</span>
-              <span className="text-2xl sm:text-3xl font-bold text-cyan-400">
-                {currentQuestions.length > 0 ? Math.round((score / currentQuestions.length) * 100) : 0}%
+            <div>
+              <span className="px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold">
+                Isolated Practice · Original Phase Progress Preserved
               </span>
+              <h2 className="text-2xl sm:text-3xl font-bold text-white mt-2">Wrong Answers Practice Finished</h2>
             </div>
-            <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
-              <span className="text-xs text-slate-400 block font-sans font-normal">Best Streak</span>
-              <span className="text-2xl sm:text-3xl font-bold text-amber-400">{maxStreak}</span>
-            </div>
-          </div>
 
-          {/* Wrong Answers Review */}
-          {wrongAnswers.length > 0 && (
-            <div className="text-left bg-[#070c18] border border-slate-800 rounded-2xl p-5 space-y-3">
-              <span className="text-xs font-semibold uppercase tracking-wider text-rose-400 block">
-                Missed Items ({wrongAnswers.length}):
-              </span>
-              <div className="divide-y divide-slate-800/60 max-h-60 overflow-y-auto pr-2">
-                {wrongAnswers.map((w, i) => (
-                  <div key={i} className="py-2.5 flex items-start justify-between gap-3 text-xs sm:text-sm">
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-white block">{w.title}</span>
-                        {w.companyName && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-950/80 border border-indigo-700/60 text-[10px] text-indigo-300 font-mono">
-                            <Building2 className="w-2.5 h-2.5" />
-                            {w.companyName}
-                          </span>
-                        )}
-                        {w.shippingMethod === 'sea' ? (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-950/80 border border-cyan-700/60 text-[10px] text-cyan-300 font-mono">
-                            <Ship className="w-2.5 h-2.5" /> By Sea
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-700/60 text-[10px] text-sky-300 font-mono">
-                            <Plane className="w-2.5 h-2.5" /> By Air
-                          </span>
-                        )}
-                        {w.origin && (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 font-mono">
-                            {w.origin === 'China' ? '🇨🇳 China' : '🇦🇪 Dubai'}
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-slate-400 text-xs font-mono font-normal block">{w.breakdown}</span>
-                    </div>
-                    <span className="font-mono text-emerald-400 font-bold shrink-0">
-                      Correct: {w.correct}
-                    </span>
-                  </div>
-                ))}
+            <div className="grid grid-cols-3 gap-3 max-w-md mx-auto font-mono">
+              <div className="p-3.5 bg-slate-900 rounded-2xl border border-slate-800">
+                <span className="text-xs text-slate-400 block font-sans">Score</span>
+                <span className="text-2xl font-bold text-emerald-400">{lastCompletedScore}/{currentQuestions.length}</span>
+              </div>
+              <div className="p-3.5 bg-slate-900 rounded-2xl border border-slate-800">
+                <span className="text-xs text-slate-400 block font-sans">Accuracy</span>
+                <span className="text-2xl font-bold text-cyan-400">
+                  {currentQuestions.length > 0 ? Math.round((lastCompletedScore / currentQuestions.length) * 100) : 0}%
+                </span>
+              </div>
+              <div className="p-3.5 bg-slate-900 rounded-2xl border border-slate-800">
+                <span className="text-xs text-slate-400 block font-sans">Still Missed</span>
+                <span className="text-2xl font-bold text-rose-300">{lastCompletedWrong.length}</span>
               </div>
             </div>
-          )}
 
-          {/* Action Buttons - 600 SemiBold */}
-          <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
-            {wrongAnswers.length > 0 && (
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              {lastCompletedWrong.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRetryMistakes}
+                  className="px-5 py-3 rounded-2xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-sm cursor-pointer"
+                >
+                  Practice Remaining {lastCompletedWrong.length} Mistakes
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleRetryMistakes}
-                className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-semibold text-sm transition-all shadow-lg"
+                onClick={() => {
+                  setIsWrongPracticeMode(false);
+                  setQuizPhase(wrongPracticeReturnTo);
+                }}
+                className="px-5 py-3 rounded-2xl bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-sm cursor-pointer"
               >
-                Retry {wrongAnswers.length} Mistakes Only
+                {wrongPracticeReturnTo === 'final_summary' ? 'Back to Final Summary' : 'Back to Phase Results'}
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleStartQuiz}
-              className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-sm transition-all shadow-lg"
-            >
-              Play Again
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setQuizPhase('setup')}
-              className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-sm transition-colors"
-            >
-              Back to Quiz Setup
-            </button>
+            </div>
           </div>
+        ) : phasedSession && phasedSession.phases[phasedSession.currentPhaseIndex] ? (
+          <PhaseResultScreen
+            session={phasedSession}
+            completedPhase={phasedSession.phases[phasedSession.currentPhaseIndex]}
+            lastScore={lastCompletedScore}
+            lastTimeSec={lastCompletedTimeSec}
+            lastWrongAnswers={lastCompletedWrong}
+            onNextPhase={handleNextPhaseFromResult}
+            onTryAgain={handleTryAgainPhase}
+            onPracticeWrongOnly={handlePracticeWrongFromPhase}
+            onSaveAndPause={handlePauseAndSaveQuiz}
+            onOpenFinalSummary={() => setQuizPhase('final_summary')}
+          />
+        ) : (
+          <div className="bg-[#0b111e] border border-slate-800 rounded-3xl p-6 sm:p-10 shadow-2xl max-w-4xl mx-auto space-y-7 text-center">
+            <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-amber-500 to-yellow-300 mx-auto flex items-center justify-center shadow-2xl shadow-amber-500/40">
+              <Trophy className="w-10 h-10 text-slate-950" />
+            </div>
+            <div>
+              <h2 className="text-3xl sm:text-4xl font-bold text-white">Quiz Completed!</h2>
+              <p className="text-slate-400 text-sm sm:text-base font-normal mt-1">Here is your memorization breakdown:</p>
+            </div>
+            <div className="grid grid-cols-3 gap-3 sm:gap-4 max-w-lg mx-auto font-mono">
+              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
+                <span className="text-xs text-slate-400 block font-sans font-normal">Score</span>
+                <span className="text-2xl sm:text-3xl font-bold text-emerald-400">{score}</span>
+              </div>
+              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
+                <span className="text-xs text-slate-400 block font-sans font-normal">Accuracy</span>
+                <span className="text-2xl sm:text-3xl font-bold text-cyan-400">
+                  {currentQuestions.length > 0 ? Math.round((score / currentQuestions.length) * 100) : 0}%
+                </span>
+              </div>
+              <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
+                <span className="text-xs text-slate-400 block font-sans font-normal">Best Streak</span>
+                <span className="text-2xl sm:text-3xl font-bold text-amber-400">{maxStreak}</span>
+              </div>
+            </div>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
+              {wrongAnswers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRetryMistakes}
+                  className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-semibold text-sm transition-all shadow-lg"
+                >
+                  Retry {wrongAnswers.length} Mistakes Only
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setQuizPhase('setup')}
+                className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-sm transition-colors"
+              >
+                Back to Quiz Setup
+              </button>
+            </div>
+          </div>
+        )
+      )}
 
-        </div>
+      {/* ================= FINAL QUIZ COMPLETION SUMMARY SCREEN ================= */}
+      {quizPhase === 'final_summary' && phasedSession && (
+        <FinalLearningSummaryScreen
+          session={phasedSession}
+          onRestartAllPhases={handleRestartAllPhases}
+          onPracticeAllWrongAnswers={handlePracticeAllWrongFromSummary}
+          onReturnToSetup={handleReturnToSetupFromFinal}
+        />
       )}
 
     </div>

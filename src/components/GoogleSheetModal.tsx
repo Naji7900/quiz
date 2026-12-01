@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { 
   Database, 
   X, 
@@ -26,12 +26,25 @@ import {
   TrendingUp,
   TrendingDown,
   Layers,
-  ArrowRight
+  ArrowRight,
+  Search,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
-import { GoogleSheetsService, CompleteSuiteRestoreResult, DEFAULT_WEB_APP_URL } from '../services/googleSheetsService';
+import {
+  GoogleSheetsService,
+  CompleteSuiteRestoreResult,
+  DEFAULT_WEB_APP_URL,
+  ConnectionState,
+  PendingSyncOperation,
+  SyncLogEntry,
+  ConflictRecord
+} from '../services/googleSheetsService';
 import { SparePartItem, CompatItem, CompareItem, RegisteredCompany, PriceChangeRecord } from '../data/initialData';
 import { getNajiHassanCatalog } from '../data/najiHassanCatalog';
 import { sound } from '../services/soundService';
+import { SyncDiagnosticsPanel } from './SyncDiagnosticsPanel';
 
 interface GoogleSheetModalProps {
   isOpen: boolean;
@@ -52,6 +65,18 @@ interface GoogleSheetModalProps {
   onResetToDefault: () => void;
   onFormatDatabase: () => void;
   lastSyncedAt: string | null;
+  connectionState?: ConnectionState;
+  lastSyncError?: string | null;
+  pendingQueue?: PendingSyncOperation[];
+  syncLogs?: SyncLogEntry[];
+  conflicts?: ConflictRecord[];
+  syncIntervalSec?: number;
+  onUpdateSyncInterval?: (sec: number) => void;
+  onRetryPendingQueue?: () => void;
+  onRemovePendingOp?: (id: string) => void;
+  onClearPendingQueue?: () => void;
+  onManualTwoWaySync?: () => void;
+  isSyncingFromSheet?: boolean;
 }
 
 // 5 rows per category for the official All-In-One Google Sheet template (0 expenses)
@@ -112,7 +137,19 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
   onRestoreCompleteSuite,
   onResetToDefault,
   onFormatDatabase,
-  lastSyncedAt
+  lastSyncedAt,
+  connectionState = 'connected',
+  lastSyncError = null,
+  pendingQueue = [],
+  syncLogs = [],
+  conflicts = [],
+  syncIntervalSec = 60,
+  onUpdateSyncInterval,
+  onRetryPendingQueue,
+  onRemovePendingOp,
+  onClearPendingQueue,
+  onManualTwoWaySync,
+  isSyncingFromSheet = false
 }) => {
   const [sheetUrl, setSheetUrl] = useState(() => {
     return GoogleSheetsService.getSavedConfig().sheetUrl || DEFAULT_WEB_APP_URL;
@@ -130,6 +167,13 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
   const [connectionResult, setConnectionResult] = useState<{ verified: boolean; sheetName?: string; error?: string } | null>(null);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
   const [templateFilter, setTemplateFilter] = useState('__all__');
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [templateSelectedNames, setTemplateSelectedNames] = useState<Set<string>>(new Set());
+  const [templateSelectionFilter, setTemplateSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
+  const [templatePriceMin, setTemplatePriceMin] = useState('');
+  const [templatePriceMax, setTemplatePriceMax] = useState('');
+  const [templateSortField, setTemplateSortField] = useState<'default' | 'name' | 'cat' | 'priceD' | 'yuan' | 'usdPlus' | 'sales'>('default');
+  const [templateSortDir, setTemplateSortDir] = useState<'asc' | 'desc'>('asc');
   const [pasteText, setPasteText] = useState('');
   const [formatConfirmText, setFormatConfirmText] = useState('');
   const [resetConfirmText, setResetConfirmText] = useState('');
@@ -241,7 +285,7 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
     setIsRestoringSuite(true);
     setStatusMessage({
       type: 'success',
-      text: 'Reading all 5 sheets from your Google Sheet...'
+      text: 'Reading all sheets from your Google Spreadsheet...'
     });
 
     try {
@@ -317,15 +361,29 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
       });
 
       try {
-        await GoogleSheetsService.backupAllToGoogleSheet(targetEndpoint, parts, photosList, compatList, mode, companies);
-        sound.playVictory();
-        const modeDesc = mode === 'multi_tab' 
-          ? `All ${parts.length} products have been written directly into ${categories.length} category spreadsheet tabs (pages) in your NAJI HASSAN Google Sheet!` 
-          : `All ${parts.length} products have been backed up directly to 'ALL PRODUCT' in your NAJI HASSAN Google Sheet!`;
-        setStatusMessage({
-          type: 'success',
-          text: `Success! ${modeDesc}`
-        });
+        const res = await GoogleSheetsService.backupAllToGoogleSheet(targetEndpoint, parts, photosList, compatList, mode, companies);
+        if (res.success) {
+          sound.playVictory();
+          const modeDesc = mode === 'multi_tab'
+            ? `All ${parts.length} products have been written directly into ${categories.length} category spreadsheet tabs (pages) in your NAJI HASSAN Google Sheet!`
+            : `All ${parts.length} products have been backed up directly to 'ALL PRODUCT' in your NAJI HASSAN Google Sheet!`;
+          setStatusMessage({
+            type: 'success',
+            text: `Success! ${modeDesc}`
+          });
+        } else if (res.queued) {
+          sound.playTick();
+          setStatusMessage({
+            type: 'error',
+            text: res.message || 'Backup could not reach Google Sheets right now and was queued for retry.'
+          });
+        } else {
+          sound.playWrong();
+          setStatusMessage({
+            type: 'error',
+            text: res.message || 'Backup to Google Sheets failed.'
+          });
+        }
       } catch (err) {
         sound.playWrong();
         setStatusMessage({
@@ -584,13 +642,75 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
     reader.readAsText(file);
   };
 
-  const filteredTemplateRows = templateFilter === '__all__' 
-    ? ALL_IN_ONE_TEMPLATE_ROWS 
-    : ALL_IN_ONE_TEMPLATE_ROWS.filter(r => r.cat === templateFilter);
+  const filteredTemplateRows = useMemo(() => {
+    const minVal = templatePriceMin.trim() === '' ? null : parseFloat(templatePriceMin);
+    const maxVal = templatePriceMax.trim() === '' ? null : parseFloat(templatePriceMax);
+
+    let list = templateFilter === '__all__'
+      ? ALL_IN_ONE_TEMPLATE_ROWS
+      : ALL_IN_ONE_TEMPLATE_ROWS.filter(r => r.cat === templateFilter);
+
+    if (templateSearch.trim()) {
+      const q = templateSearch.trim().toLowerCase();
+      list = list.filter(r => r.name.toLowerCase().includes(q) || r.cat.toLowerCase().includes(q));
+    }
+    if (templateSelectionFilter === 'selected') {
+      list = list.filter(r => templateSelectedNames.has(r.name));
+    } else if (templateSelectionFilter === 'unselected') {
+      list = list.filter(r => !templateSelectedNames.has(r.name));
+    }
+    if (minVal !== null && !isNaN(minVal)) {
+      list = list.filter(r => r.priceD >= minVal);
+    }
+    if (maxVal !== null && !isNaN(maxVal)) {
+      list = list.filter(r => r.priceD <= maxVal);
+    }
+    if (templateSortField !== 'default') {
+      list = [...list].sort((a, b) => {
+        const dir = templateSortDir === 'asc' ? 1 : -1;
+        switch (templateSortField) {
+          case 'name':
+            return a.name.localeCompare(b.name) * dir;
+          case 'cat':
+            return a.cat.localeCompare(b.cat) * dir;
+          case 'priceD':
+            return (a.priceD - b.priceD) * dir;
+          case 'yuan':
+            return (a.yuan - b.yuan) * dir;
+          case 'usdPlus':
+            return (a.usdPlus - b.usdPlus) * dir;
+          case 'sales':
+            return (a.sales - b.sales) * dir;
+          default:
+            return 0;
+        }
+      });
+    }
+    return list;
+  }, [
+    templateFilter,
+    templateSearch,
+    templateSelectionFilter,
+    templateSelectedNames,
+    templatePriceMin,
+    templatePriceMax,
+    templateSortField,
+    templateSortDir
+  ]);
+
+  const toggleTemplateSort = (field: 'name' | 'cat' | 'priceD' | 'yuan' | 'usdPlus' | 'sales') => {
+    sound.playTick();
+    if (templateSortField === field) {
+      setTemplateSortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setTemplateSortField(field);
+      setTemplateSortDir('asc');
+    }
+  };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-5">
-      <div className="bg-[#0b111e] border border-slate-700/80 rounded-3xl max-w-5xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5">
+      <div className="bg-[#0b111e] border border-slate-700/80 rounded-3xl max-w-5xl w-full max-h-[92dvh] flex flex-col shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
         
         {/* Modal Header */}
         <div className="p-5 sm:p-6 border-b border-slate-800 flex items-center justify-between bg-slate-900/90 shrink-0">
@@ -696,6 +816,23 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
             </div>
           )}
 
+          {/* Diagnostics, Bound Sheet ID, Proxy Health & Queue */}
+          <SyncDiagnosticsPanel
+            connectionState={connectionState}
+            lastSyncedAt={lastSyncedAt}
+            lastSyncError={lastSyncError}
+            pendingQueue={pendingQueue}
+            syncLogs={syncLogs}
+            conflicts={conflicts}
+            syncIntervalSec={syncIntervalSec}
+            isSyncingFromSheet={isSyncingFromSheet}
+            onUpdateSyncInterval={onUpdateSyncInterval}
+            onRetryPendingQueue={onRetryPendingQueue}
+            onRemovePendingOp={onRemovePendingOp}
+            onClearPendingQueue={onClearPendingQueue}
+            onManualTwoWaySync={onManualTwoWaySync}
+          />
+
           {/* TAB 0: DATA DICTIONARY & RESTORE README */}
           {activeTab === 'readme' && (
             <div className="space-y-6">
@@ -707,7 +844,7 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
                     <Database className="w-5 h-5 text-cyan-400" />
                     <div>
                       <h4 className="text-base font-bold text-white">Complete Suite 2-Way Synchronization Hub</h4>
-                      <p className="text-xs text-slate-400">Back up or restore all 5 sheets (Spare Parts, Companies, Price Tracker, Photos, LCDs) with 1 click.</p>
+                      <p className="text-xs text-slate-400">Back up or restore all suite sheets (Catalog, Companies, Price Tracker, Photos, LCDs, Archives, Settings, Quiz) with 1 click.</p>
                     </div>
                   </div>
                   <div className="flex items-center gap-2 text-xs font-mono">
@@ -891,7 +1028,7 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Code2 className="w-5 h-5 text-cyan-400" />
-                      <span className="font-bold text-white text-sm">Google Apps Script (Code.gs) for All 5 Tabs</span>
+                      <span className="font-bold text-white text-sm">Google Apps Script (Code.gs) for Full 10+ Tab Suite</span>
                     </div>
                     <button
                       type="button"
@@ -911,22 +1048,22 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
                   </div>
                   <ol className="text-xs text-slate-300 space-y-1 list-decimal list-inside bg-slate-900/60 p-3.5 rounded-xl border border-slate-800">
                     <li>Open your Google Sheet and click <strong>Extensions &gt; Apps Script</strong>.</li>
-                    <li>Delete any existing code and paste this script.</li>
-                    <li>Click <strong>Deploy &gt; New deployment</strong>, select type <strong>Web app</strong>.</li>
-                    <li>Set <em>Execute as:</em> <strong>Me</strong> and <em>Who has access:</em> <strong>Anyone</strong>.</li>
-                    <li>Copy the Web App URL and paste it into the Web App URL input above!</li>
+                    <li>Delete any existing code, paste this script, and set Script Property <code className="text-cyan-300 font-mono">APPS_SCRIPT_SECRET</code> if using shared secret auth.</li>
+                    <li>Run <code className="text-cyan-300 font-mono">installTriggers()</code> once to enable time-based sync triggers.</li>
+                    <li>Click <strong>Deploy &gt; New deployment</strong>, select type <strong>Web app</strong>, set <em>Execute as:</em> <strong>Me</strong> and <em>Who has access:</em> <strong>Anyone</strong>.</li>
+                    <li>Copy the Web App URL (/exec) and keep it configured in the server environment or box above!</li>
                   </ol>
                 </div>
               )}
 
-              {/* 3. Comprehensive Data Dictionary (README for All 5 Sheets) */}
+              {/* 3. Comprehensive Data Dictionary */}
               <div className="space-y-4">
                 <div className="flex items-center justify-between pb-1 border-b border-slate-800">
                   <h4 className="text-sm font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-2">
                     <Layers className="w-4 h-4 text-cyan-400" />
                     <span>Complete Data Dictionary & Google Sheets Schema</span>
                   </h4>
-                  <span className="text-xs text-slate-400 font-mono">5 Dedicated Sheets</span>
+                  <span className="text-xs text-slate-400 font-mono">10+ Structured Suite Tabs</span>
                 </div>
 
                 {/* Sheet 1: ALL PRODUCT */}
@@ -1328,45 +1465,217 @@ export const GoogleSheetModal: React.FC<GoogleSheetModalProps> = ({
                 </div>
               </div>
 
+              {/* Search, Selection & Price Filter Bar */}
+              <div className="p-3 rounded-2xl bg-slate-900/70 border border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+                  <div className="relative flex-1 min-w-[180px] max-w-xs">
+                    <Search className="w-3.5 h-3.5 text-cyan-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={templateSearch}
+                      onChange={(e) => setTemplateSearch(e.target.value)}
+                      placeholder="Filter product name..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-950 border border-slate-700 focus:border-cyan-400 rounded-xl text-white placeholder-slate-500 outline-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center p-0.5 bg-slate-950 border border-slate-800 rounded-xl text-[11px]">
+                    {([
+                      { id: 'all', label: `All (${ALL_IN_ONE_TEMPLATE_ROWS.length})` },
+                      { id: 'selected', label: `Selected (${templateSelectedNames.size})` },
+                      { id: 'unselected', label: 'Unselected' }
+                    ] as const).map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          sound.playTick();
+                          setTemplateSelectionFilter(opt.id);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg font-semibold transition-all cursor-pointer ${
+                          templateSelectionFilter === opt.id
+                            ? 'bg-cyan-500 text-slate-950 font-bold'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-[11px] font-semibold text-slate-400">Price D:</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={templatePriceMin}
+                    onChange={(e) => setTemplatePriceMin(e.target.value)}
+                    placeholder="Min"
+                    className="w-16 px-2 py-1 bg-slate-950 border border-slate-700 focus:border-cyan-400 rounded-xl text-xs font-mono text-white placeholder-slate-500 outline-none"
+                  />
+                  <span className="text-slate-500">–</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={templatePriceMax}
+                    onChange={(e) => setTemplatePriceMax(e.target.value)}
+                    placeholder="Max"
+                    className="w-16 px-2 py-1 bg-slate-950 border border-slate-700 focus:border-cyan-400 rounded-xl text-xs font-mono text-white placeholder-slate-500 outline-none"
+                  />
+                  {(templateSearch || templateSelectionFilter !== 'all' || templatePriceMin || templatePriceMax || templateSortField !== 'default') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playTick();
+                        setTemplateSearch('');
+                        setTemplateSelectionFilter('all');
+                        setTemplatePriceMin('');
+                        setTemplatePriceMax('');
+                        setTemplateSortField('default');
+                      }}
+                      className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+
               {/* Table Preview - 500 Medium data, 600 SemiBold product names */}
               <div className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950/70 shadow-xl">
                 <div className="overflow-x-auto max-h-[380px]">
-                  <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                  <table className="min-w-[680px] w-full text-left border-collapse text-xs sm:text-sm">
                     <thead className="sticky top-0 bg-[#0d1424] text-slate-300 uppercase text-[11px] font-semibold tracking-wider border-b-2 border-slate-700 z-10">
                       <tr>
-                        <th className="py-3 px-4 font-semibold border-b border-slate-700">Product Name</th>
-                        <th className="py-3 px-4 font-semibold border-b border-slate-700">Category (Brand _Part Type)</th>
-                        <th className="py-3 px-4 text-right font-mono text-cyan-400 font-semibold border-b border-slate-700">Price D</th>
-                        <th className="py-3 px-4 text-right font-mono text-amber-300 font-semibold border-b border-slate-700">Yuan ¥</th>
-                        <th className="py-3 px-4 text-right font-mono text-emerald-400 font-semibold border-b border-slate-700">USD+</th>
-                        <th className="py-3 px-4 text-right font-mono text-violet-400 font-semibold border-b border-slate-700">Sales $</th>
+                        <th className="py-3 px-3 w-10 text-center border-b border-slate-700">
+                          <input
+                            type="checkbox"
+                            checked={filteredTemplateRows.length > 0 && filteredTemplateRows.every(r => templateSelectedNames.has(r.name))}
+                            onChange={(e) => {
+                              sound.playTick();
+                              setTemplateSelectedNames(prev => {
+                                const next = new Set(prev);
+                                if (e.target.checked) {
+                                  filteredTemplateRows.forEach(r => next.add(r.name));
+                                } else {
+                                  filteredTemplateRows.forEach(r => next.delete(r.name));
+                                }
+                                return next;
+                              });
+                            }}
+                            className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                            title="Select / unselect visible rows"
+                          />
+                        </th>
+                        <th
+                          onClick={() => toggleTemplateSort('name')}
+                          className="py-3 px-4 font-semibold border-b border-slate-700 cursor-pointer hover:text-cyan-300 select-none"
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            Product Name
+                            {templateSortField === 'name' ? (templateSortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                          </span>
+                        </th>
+                        <th
+                          onClick={() => toggleTemplateSort('cat')}
+                          className="py-3 px-4 font-semibold border-b border-slate-700 cursor-pointer hover:text-cyan-300 select-none"
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            Category (Brand _Part Type)
+                            {templateSortField === 'cat' ? (templateSortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                          </span>
+                        </th>
+                        <th
+                          onClick={() => toggleTemplateSort('priceD')}
+                          className="py-3 px-4 text-right font-mono text-cyan-400 font-semibold border-b border-slate-700 cursor-pointer hover:text-cyan-200 select-none"
+                        >
+                          <span className="inline-flex items-center justify-end gap-1">
+                            Price D
+                            {templateSortField === 'priceD' ? (templateSortDir === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                          </span>
+                        </th>
+                        <th
+                          onClick={() => toggleTemplateSort('yuan')}
+                          className="py-3 px-4 text-right font-mono text-amber-300 font-semibold border-b border-slate-700 cursor-pointer hover:text-amber-200 select-none"
+                        >
+                          <span className="inline-flex items-center justify-end gap-1">
+                            Yuan ¥
+                            {templateSortField === 'yuan' ? (templateSortDir === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                          </span>
+                        </th>
+                        <th
+                          onClick={() => toggleTemplateSort('usdPlus')}
+                          className="py-3 px-4 text-right font-mono text-emerald-400 font-semibold border-b border-slate-700 cursor-pointer hover:text-emerald-200 select-none"
+                        >
+                          <span className="inline-flex items-center justify-end gap-1">
+                            USD+
+                            {templateSortField === 'usdPlus' ? (templateSortDir === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                          </span>
+                        </th>
+                        <th
+                          onClick={() => toggleTemplateSort('sales')}
+                          className="py-3 px-4 text-right font-mono text-violet-400 font-semibold border-b border-slate-700 cursor-pointer hover:text-violet-200 select-none"
+                        >
+                          <span className="inline-flex items-center justify-end gap-1">
+                            Sales $
+                            {templateSortField === 'sales' ? (templateSortDir === 'asc' ? <ArrowUp className="w-3 h-3" /> : <ArrowDown className="w-3 h-3" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                          </span>
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-700/80 font-mono font-medium">
-                      {filteredTemplateRows.map((r, i) => (
-                        <tr key={i} className="hover:bg-slate-850/50 transition-colors border-b border-slate-700/80">
-                          <td className="py-2.5 px-4 font-sans font-semibold text-white text-xs sm:text-sm">
-                            {r.name}
-                          </td>
-                          <td className="py-2.5 px-4 font-sans text-xs text-slate-300 font-normal">
-                            <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300 font-medium">
-                              {r.cat}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-cyan-300 font-bold tabular-nums">
-                            {r.priceD} D
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-amber-300 font-bold tabular-nums">
-                            ¥{r.yuan}
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-emerald-400 font-bold tabular-nums">
-                            ${r.usdPlus}
-                          </td>
-                          <td className="py-2.5 px-4 text-right text-violet-300 font-bold tabular-nums">
-                            ${r.sales}
+                      {filteredTemplateRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-6 text-center text-slate-400 font-sans text-xs">
+                            No matching template products found.
                           </td>
                         </tr>
-                      ))}
+                      ) : (
+                        filteredTemplateRows.map((r, i) => {
+                          const isSel = templateSelectedNames.has(r.name);
+                          return (
+                            <tr key={i} className={`transition-colors border-b border-slate-700/80 ${isSel ? 'bg-cyan-500/10 hover:bg-cyan-500/15' : 'hover:bg-slate-850/50'}`}>
+                              <td className="py-2.5 px-3 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={isSel}
+                                  onChange={() => {
+                                    sound.playTick();
+                                    setTemplateSelectedNames(prev => {
+                                      const next = new Set(prev);
+                                      if (next.has(r.name)) next.delete(r.name);
+                                      else next.add(r.name);
+                                      return next;
+                                    });
+                                  }}
+                                  className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                                />
+                              </td>
+                              <td className="py-2.5 px-4 font-sans font-semibold text-white text-xs sm:text-sm">
+                                {r.name}
+                              </td>
+                              <td className="py-2.5 px-4 font-sans text-xs text-slate-300 font-normal">
+                                <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-slate-300 font-medium">
+                                  {r.cat}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-cyan-300 font-bold tabular-nums">
+                                {r.priceD} D
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-amber-300 font-bold tabular-nums">
+                                ¥{r.yuan}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-emerald-400 font-bold tabular-nums">
+                                ${r.usdPlus}
+                              </td>
+                              <td className="py-2.5 px-4 text-right text-violet-300 font-bold tabular-nums">
+                                ${r.sales}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>

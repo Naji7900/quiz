@@ -14,7 +14,10 @@ import {
   Building2,
   CheckSquare,
   ChevronDown,
-  Eraser
+  Eraser,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 import { PriceChangeRecord, SparePartItem, AUTHENTIC_GOOGLE_SHEET_CATEGORIES } from '../data/initialData';
 import { sound } from '../services/soundService';
@@ -45,6 +48,11 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
   const [activeSection, setActiveSection] = useState<'all' | 'new' | 'increase' | 'decrease'>(initialFilter || 'all');
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
+  const [selectionFilter, setSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
+  const [sortField, setSortField] = useState<'default' | 'name' | 'oldD' | 'newD' | 'deltaD' | 'newUsd' | 'date'>('default');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [priceMin, setPriceMin] = useState('');
+  const [priceMax, setPriceMax] = useState('');
 
   // Row selection & inline Add dropdown menu state
   const [selectedRecordIds, setSelectedRecordIds] = useState<Set<string>>(new Set());
@@ -253,8 +261,29 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
     return Array.from(set).sort();
   }, [priceChanges]);
 
+  const getDisplayOld = (item: PriceChangeRecord) => item.oldValue ?? item.oldD ?? 0;
+  const getDisplayNew = (item: PriceChangeRecord) => item.newValue ?? item.newD ?? 0;
+  const getDisplayDelta = (item: PriceChangeRecord) => item.deltaValue ?? item.deltaD ?? 0;
+
+  const getFieldMeta = (item: PriceChangeRecord) => {
+    const field = item.priceField || 'd';
+    if (field === 'yuan') return { unit: '¥', badge: 'Yuan ¥', isAed: false, isUsd: false };
+    if (field === 'usd') return { unit: '$', badge: 'USD+', isAed: false, isUsd: true };
+    if (field === 'salesPrice') return { unit: '$', badge: 'Sales $', isAed: false, isUsd: true };
+    return { unit: ' D', badge: 'AED', isAed: true, isUsd: false };
+  };
+
+  const formatFieldVal = (val: number, item: PriceChangeRecord, signed = false) => {
+    const meta = getFieldMeta(item);
+    const prefix = signed && val > 0 ? '+' : '';
+    return meta.isUsd ? `${prefix}$${formatNum(val)}` : `${prefix}${formatNum(val)}${meta.unit}`;
+  };
+
   const filterList = (list: PriceChangeRecord[]) => {
-    return list.filter(item => {
+    const minVal = parseFloat(priceMin);
+    const maxVal = parseFloat(priceMax);
+
+    let result = list.filter(item => {
       const q = searchTerm.trim().toLowerCase();
       const matchesSearch = !q || 
         item.name.toLowerCase().includes(q) || 
@@ -262,14 +291,68 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
         (item.note && item.note.toLowerCase().includes(q));
 
       const matchesCat = categoryFilter === 'ALL' || item.cat === categoryFilter;
+      const isSelected = selectedRecordIds.has(item.id);
+      const matchesSel =
+        selectionFilter === 'all' ||
+        (selectionFilter === 'selected' && isSelected) ||
+        (selectionFilter === 'unselected' && !isSelected);
+      const valForRange = getDisplayNew(item);
+      const matchesMin = isNaN(minVal) || valForRange >= minVal;
+      const matchesMax = isNaN(maxVal) || valForRange <= maxVal;
 
-      return matchesSearch && matchesCat;
+      return matchesSearch && matchesCat && matchesSel && matchesMin && matchesMax;
     });
+
+    if (sortField !== 'default') {
+      const dir = sortDir === 'asc' ? 1 : -1;
+      result = [...result].sort((a, b) => {
+        if (sortField === 'name') return a.name.localeCompare(b.name) * dir;
+        if (sortField === 'oldD') return (getDisplayOld(a) - getDisplayOld(b)) * dir;
+        if (sortField === 'newD') return (getDisplayNew(a) - getDisplayNew(b)) * dir;
+        if (sortField === 'deltaD') return (getDisplayDelta(a) - getDisplayDelta(b)) * dir;
+        if (sortField === 'newUsd') return ((a.newUsd || 0) - (b.newUsd || 0)) * dir;
+        if (sortField === 'date') return (a.date || '').localeCompare(b.date || '') * dir;
+        return 0;
+      });
+    }
+
+    return result;
   };
 
-  const filteredNew = useMemo(() => filterList(newProducts), [newProducts, searchTerm, categoryFilter]);
-  const filteredIncreases = useMemo(() => filterList(priceIncreases), [priceIncreases, searchTerm, categoryFilter]);
-  const filteredDecreases = useMemo(() => filterList(priceDecreases), [priceDecreases, searchTerm, categoryFilter]);
+  const handleToggleSort = (field: 'name' | 'oldD' | 'newD' | 'deltaD' | 'newUsd' | 'date') => {
+    sound.playTick();
+    if (sortField === field) {
+      if (sortDir === 'asc') {
+        setSortDir('desc');
+      } else {
+        setSortField('default');
+        setSortDir('asc');
+      }
+    } else {
+      setSortField(field);
+      setSortDir('asc');
+    }
+  };
+
+  const renderSortIcon = (field: 'name' | 'oldD' | 'newD' | 'deltaD' | 'newUsd' | 'date') => {
+    if (sortField !== field) return <ArrowUpDown className="w-3 h-3 opacity-50 shrink-0" />;
+    return sortDir === 'asc'
+      ? <ArrowUp className="w-3 h-3 text-cyan-400 shrink-0" />
+      : <ArrowDown className="w-3 h-3 text-cyan-400 shrink-0" />;
+  };
+
+  const filteredNew = useMemo(
+    () => filterList(newProducts),
+    [newProducts, searchTerm, categoryFilter, selectionFilter, selectedRecordIds, sortField, sortDir, priceMin, priceMax]
+  );
+  const filteredIncreases = useMemo(
+    () => filterList(priceIncreases),
+    [priceIncreases, searchTerm, categoryFilter, selectionFilter, selectedRecordIds, sortField, sortDir, priceMin, priceMax]
+  );
+  const filteredDecreases = useMemo(
+    () => filterList(priceDecreases),
+    [priceDecreases, searchTerm, categoryFilter, selectionFilter, selectedRecordIds, sortField, sortDir, priceMin, priceMax]
+  );
 
   const toggleSelectRecord = (id: string) => {
     sound.playTick();
@@ -483,11 +566,37 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
           </div>
         </div>
 
-        <span className="text-[11px] font-mono text-slate-400">
-          {selectedInSection.length > 0
-            ? `${selectedInSection.length} of ${list.length} selected`
-            : `${list.length} item${list.length === 1 ? '' : 's'}`}
-        </span>
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1 p-0.5 bg-slate-950 rounded-xl border border-slate-800">
+            {[
+              { id: 'all', label: 'All' },
+              { id: 'selected', label: 'Selected' },
+              { id: 'unselected', label: 'Unselected' }
+            ].map(f => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => {
+                  sound.playTick();
+                  setSelectionFilter(f.id as 'all' | 'selected' | 'unselected');
+                }}
+                className={`px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
+                  selectionFilter === f.id
+                    ? 'bg-cyan-500 text-slate-950 font-bold'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          <span className="text-[11px] font-mono text-slate-400">
+            {selectedInSection.length > 0
+              ? `${selectedInSection.length} of ${list.length} selected`
+              : `${list.length} item${list.length === 1 ? '' : 's'}`}
+          </span>
+        </div>
       </div>
     );
   };
@@ -578,43 +687,141 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
           </div>
         </div>
 
-        {/* Search & Category Filter */}
-        <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-cyan-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Search product name or model..."
-              className="w-full bg-[#070c18] border border-slate-700 focus:border-cyan-400 rounded-xl pl-10 pr-9 py-2.5 text-sm text-white placeholder-slate-400 outline-none font-medium"
-            />
-            {searchTerm && (
-              <button
-                type="button"
-                onClick={() => setSearchTerm('')}
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
+        {/* Search, Category, Selection, Name & Price Filters */}
+        <div className="space-y-3">
+          <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-cyan-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Search product name or model..."
+                className="w-full bg-[#070c18] border border-slate-700 focus:border-cyan-400 rounded-xl pl-10 pr-9 py-2.5 text-sm text-white placeholder-slate-400 outline-none font-medium min-h-[40px]"
+              />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {categories.length > 0 && (
+              <div className="flex items-center gap-2 shrink-0">
+                <Filter className="w-4 h-4 text-slate-400" />
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="w-full sm:w-auto bg-[#070c18] border border-slate-700 rounded-xl px-3 py-2.5 text-xs sm:text-sm text-slate-200 font-semibold focus:outline-none focus:border-cyan-400 cursor-pointer min-h-[40px]"
+                >
+                  <option value="ALL">All Categories</option>
+                  {categories.map(cat => (
+                    <option key={cat} value={cat}>{cat}</option>
+                  ))}
+                </select>
+              </div>
             )}
           </div>
 
-          {categories.length > 0 && (
-            <div className="flex items-center gap-2 shrink-0">
-              <Filter className="w-4 h-4 text-slate-400" />
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="bg-[#070c18] border border-slate-700 rounded-xl px-3 py-2.5 text-xs sm:text-sm text-slate-200 font-semibold focus:outline-none focus:border-cyan-400 cursor-pointer"
-              >
-                <option value="ALL">All Categories</option>
-                {categories.map(cat => (
-                  <option key={cat} value={cat}>{cat}</option>
-                ))}
-              </select>
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-slate-800/70">
+            <div className="flex items-center gap-1 p-1 bg-[#070c18] rounded-xl border border-slate-800">
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'selected', label: `Selected (${selectedRecordIds.size})` },
+                { id: 'unselected', label: 'Unselected' }
+              ].map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    setSelectionFilter(opt.id as 'all' | 'selected' | 'unselected');
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                    selectionFilter === opt.id
+                      ? 'bg-cyan-500 text-slate-950 font-bold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
-          )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 bg-[#070c18] border border-slate-800 rounded-xl px-2.5 py-1">
+                <span className="text-[11px] font-semibold text-slate-400">Price D:</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={priceMin}
+                  onChange={(e) => setPriceMin(e.target.value)}
+                  placeholder="Min"
+                  className="w-14 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-mono text-white outline-none"
+                />
+                <span className="text-slate-600">-</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={priceMax}
+                  onChange={(e) => setPriceMax(e.target.value)}
+                  placeholder="Max"
+                  className="w-14 bg-slate-900 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-mono text-white outline-none"
+                />
+              </div>
+
+              <select
+                value={sortField === 'default' ? 'default' : `${sortField}:${sortDir}`}
+                onChange={(e) => {
+                  sound.playTick();
+                  const val = e.target.value;
+                  if (val === 'default') {
+                    setSortField('default');
+                    setSortDir('asc');
+                  } else {
+                    const [f, d] = val.split(':') as [typeof sortField, 'asc' | 'desc'];
+                    setSortField(f);
+                    setSortDir(d);
+                  }
+                }}
+                aria-label="Sort price tracker records"
+                className="bg-[#070c18] border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 font-semibold outline-none cursor-pointer min-h-[36px]"
+              >
+                <option value="default">Sort: Default</option>
+                <option value="name:asc">Product Name (A - Z)</option>
+                <option value="name:desc">Product Name (Z - A)</option>
+                <option value="newD:asc">New Price D (Low - High)</option>
+                <option value="newD:desc">New Price D (High - Low)</option>
+                <option value="oldD:asc">Previous Price D (Low - High)</option>
+                <option value="oldD:desc">Previous Price D (High - Low)</option>
+                <option value="deltaD:asc">Price Diff (Low - High)</option>
+                <option value="deltaD:desc">Price Diff (High - Low)</option>
+              </select>
+
+              {(selectionFilter !== 'all' || sortField !== 'default' || priceMin || priceMax || searchTerm || categoryFilter !== 'ALL') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    setSelectionFilter('all');
+                    setSortField('default');
+                    setSortDir('asc');
+                    setPriceMin('');
+                    setPriceMax('');
+                    setSearchTerm('');
+                    setCategoryFilter('ALL');
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -654,23 +861,45 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
+                <table className="w-full min-w-[680px] text-left text-sm">
                   <thead>
                     <tr className="bg-slate-900/90 text-xs font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800">
-                      <th className="py-3 px-3 w-10 text-center">
-                        <input
-                          type="checkbox"
-                          checked={filteredNew.length > 0 && filteredNew.every(i => selectedRecordIds.has(i.id))}
-                          onChange={() => toggleSelectSection(filteredNew)}
-                          className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0 cursor-pointer"
-                          title="Select all in New Products"
-                        />
+                      <th className="py-3 px-2 w-16 text-center">
+                        <div className="flex flex-col items-center gap-1">
+                          <input
+                            type="checkbox"
+                            checked={filteredNew.length > 0 && filteredNew.every(i => selectedRecordIds.has(i.id))}
+                            onChange={() => toggleSelectSection(filteredNew)}
+                            className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0 cursor-pointer"
+                            title="Select all in New Products"
+                          />
+                        </div>
                       </th>
-                      <th className="py-3 px-4">Product Name</th>
+                      <th className="py-3 px-4">
+                        <button type="button" onClick={() => handleToggleSort('name')} className="inline-flex items-center gap-1 hover:text-cyan-300 cursor-pointer uppercase">
+                          <span>Product Name</span>
+                          {renderSortIcon('name')}
+                        </button>
+                      </th>
                       <th className="py-3 px-4">Category</th>
-                      <th className="py-3 px-4 text-right">Registered Price D</th>
-                      <th className="py-3 px-4 text-right">USD+</th>
-                      <th className="py-3 px-4">Date Added</th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('newD')} className="inline-flex items-center gap-1 hover:text-cyan-300 cursor-pointer uppercase ml-auto">
+                          <span>Registered Price D</span>
+                          {renderSortIcon('newD')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('newUsd')} className="inline-flex items-center gap-1 hover:text-emerald-300 cursor-pointer uppercase ml-auto">
+                          <span>USD+</span>
+                          {renderSortIcon('newUsd')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4">
+                        <button type="button" onClick={() => handleToggleSort('date')} className="inline-flex items-center gap-1 hover:text-white cursor-pointer uppercase">
+                          <span>Date Added</span>
+                          {renderSortIcon('date')}
+                        </button>
+                      </th>
                       <th className="py-3 px-4 text-center">Action</th>
                     </tr>
                   </thead>
@@ -775,10 +1004,10 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
+                <table className="w-full min-w-[680px] text-left text-sm">
                   <thead>
                     <tr className="bg-slate-900/90 text-xs font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800">
-                      <th className="py-3 px-3 w-10 text-center">
+                      <th className="py-3 px-2 w-16 text-center">
                         <input
                           type="checkbox"
                           checked={filteredIncreases.length > 0 && filteredIncreases.every(i => selectedRecordIds.has(i.id))}
@@ -787,11 +1016,36 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
                           title="Select all in Price Increase"
                         />
                       </th>
-                      <th className="py-3 px-4">Product Name</th>
-                      <th className="py-3 px-4 text-right">Previous Price</th>
-                      <th className="py-3 px-4 text-right">New Price</th>
-                      <th className="py-3 px-4 text-right">Price Difference</th>
-                      <th className="py-3 px-4">Date of Change</th>
+                      <th className="py-3 px-4">
+                        <button type="button" onClick={() => handleToggleSort('name')} className="inline-flex items-center gap-1 hover:text-amber-300 cursor-pointer uppercase">
+                          <span>Product Name</span>
+                          {renderSortIcon('name')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('oldD')} className="inline-flex items-center gap-1 hover:text-white cursor-pointer uppercase ml-auto">
+                          <span>Previous Price</span>
+                          {renderSortIcon('oldD')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('newD')} className="inline-flex items-center gap-1 hover:text-amber-300 cursor-pointer uppercase ml-auto">
+                          <span>New Price</span>
+                          {renderSortIcon('newD')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('deltaD')} className="inline-flex items-center gap-1 hover:text-amber-300 cursor-pointer uppercase ml-auto">
+                          <span>Price Difference</span>
+                          {renderSortIcon('deltaD')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4">
+                        <button type="button" onClick={() => handleToggleSort('date')} className="inline-flex items-center gap-1 hover:text-white cursor-pointer uppercase">
+                          <span>Date of Change</span>
+                          {renderSortIcon('date')}
+                        </button>
+                      </th>
                       <th className="py-3 px-4 text-center">Action</th>
                     </tr>
                   </thead>
@@ -821,15 +1075,19 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
                             )}
                           </td>
                           <td className="py-3.5 px-4 text-right text-slate-400">
-                            <div>{formatNum(item.oldD)} D</div>
-                            <span className="text-[11px] text-slate-500 font-sans">${formatNum(item.oldUsd)}</span>
+                            <div>{formatFieldVal(getDisplayOld(item), item)}</div>
+                            <span className="text-[11px] text-slate-500 font-sans">
+                              {getFieldMeta(item).isAed ? `$${formatNum(item.oldUsd)}` : getFieldMeta(item).badge}
+                            </span>
                           </td>
                           <td className="py-3.5 px-4 text-right font-bold text-amber-400">
-                            <div>{formatNum(item.newD)} D</div>
-                            <span className="text-[11px] text-amber-300/80 font-sans">${formatNum(item.newUsd)}</span>
+                            <div>{formatFieldVal(getDisplayNew(item), item)}</div>
+                            <span className="text-[11px] text-amber-300/80 font-sans">
+                              {getFieldMeta(item).isAed ? `$${formatNum(item.newUsd)}` : getFieldMeta(item).badge}
+                            </span>
                           </td>
                           <td className="py-3.5 px-4 text-right font-bold text-amber-400">
-                            <div>+{formatNum(item.deltaD)} D</div>
+                            <div>{formatFieldVal(getDisplayDelta(item), item, true)}</div>
                             <span className="text-[11px] font-sans font-normal text-amber-300/70">+{item.percentage}%</span>
                           </td>
                           <td className="py-3.5 px-4 font-sans text-xs text-slate-400">
@@ -898,10 +1156,10 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
+                <table className="w-full min-w-[680px] text-left text-sm">
                   <thead>
                     <tr className="bg-slate-900/90 text-xs font-semibold text-slate-400 uppercase tracking-wider border-b border-slate-800">
-                      <th className="py-3 px-3 w-10 text-center">
+                      <th className="py-3 px-2 w-16 text-center">
                         <input
                           type="checkbox"
                           checked={filteredDecreases.length > 0 && filteredDecreases.every(i => selectedRecordIds.has(i.id))}
@@ -910,11 +1168,36 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
                           title="Select all in Price Decrease"
                         />
                       </th>
-                      <th className="py-3 px-4">Product Name</th>
-                      <th className="py-3 px-4 text-right">Previous Price</th>
-                      <th className="py-3 px-4 text-right">New Price</th>
-                      <th className="py-3 px-4 text-right">Price Difference</th>
-                      <th className="py-3 px-4">Date of Change</th>
+                      <th className="py-3 px-4">
+                        <button type="button" onClick={() => handleToggleSort('name')} className="inline-flex items-center gap-1 hover:text-emerald-300 cursor-pointer uppercase">
+                          <span>Product Name</span>
+                          {renderSortIcon('name')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('oldD')} className="inline-flex items-center gap-1 hover:text-white cursor-pointer uppercase ml-auto">
+                          <span>Previous Price</span>
+                          {renderSortIcon('oldD')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('newD')} className="inline-flex items-center gap-1 hover:text-emerald-300 cursor-pointer uppercase ml-auto">
+                          <span>New Price</span>
+                          {renderSortIcon('newD')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4 text-right">
+                        <button type="button" onClick={() => handleToggleSort('deltaD')} className="inline-flex items-center gap-1 hover:text-emerald-300 cursor-pointer uppercase ml-auto">
+                          <span>Price Difference</span>
+                          {renderSortIcon('deltaD')}
+                        </button>
+                      </th>
+                      <th className="py-3 px-4">
+                        <button type="button" onClick={() => handleToggleSort('date')} className="inline-flex items-center gap-1 hover:text-white cursor-pointer uppercase">
+                          <span>Date of Change</span>
+                          {renderSortIcon('date')}
+                        </button>
+                      </th>
                       <th className="py-3 px-4 text-center">Action</th>
                     </tr>
                   </thead>
@@ -944,15 +1227,19 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
                             )}
                           </td>
                           <td className="py-3.5 px-4 text-right text-slate-400">
-                            <div>{formatNum(item.oldD)} D</div>
-                            <span className="text-[11px] text-slate-500 font-sans">${formatNum(item.oldUsd)}</span>
+                            <div>{formatFieldVal(getDisplayOld(item), item)}</div>
+                            <span className="text-[11px] text-slate-500 font-sans">
+                              {getFieldMeta(item).isAed ? `$${formatNum(item.oldUsd)}` : getFieldMeta(item).badge}
+                            </span>
                           </td>
                           <td className="py-3.5 px-4 text-right font-bold text-emerald-400">
-                            <div>{formatNum(item.newD)} D</div>
-                            <span className="text-[11px] text-emerald-300/80 font-sans">${formatNum(item.newUsd)}</span>
+                            <div>{formatFieldVal(getDisplayNew(item), item)}</div>
+                            <span className="text-[11px] text-emerald-300/80 font-sans">
+                              {getFieldMeta(item).isAed ? `$${formatNum(item.newUsd)}` : getFieldMeta(item).badge}
+                            </span>
                           </td>
                           <td className="py-3.5 px-4 text-right font-bold text-emerald-400">
-                            <div>{formatNum(item.deltaD)} D</div>
+                            <div>{formatFieldVal(getDisplayDelta(item), item)}</div>
                             <span className="text-[11px] font-sans font-normal text-emerald-300/70">{item.percentage}%</span>
                           </td>
                           <td className="py-3.5 px-4 font-sans text-xs text-slate-400">
@@ -987,8 +1274,8 @@ export const PriceTrackerView: React.FC<PriceTrackerViewProps> = ({
 
       {/* ADD PRODUCT / PRICE TRACKER MODAL */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-[#0b111e] border-2 border-cyan-500/50 rounded-3xl max-w-xl w-full p-6 shadow-2xl animate-in zoom-in-95 duration-150 my-8">
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-[#0b111e] border-2 border-cyan-500/50 rounded-3xl max-w-xl w-full p-4 sm:p-6 shadow-2xl animate-in zoom-in-95 duration-150 my-auto max-h-[92dvh] overflow-y-auto">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800 mb-4">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-cyan-400">

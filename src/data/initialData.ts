@@ -53,6 +53,11 @@ export interface PriceChangeRecord {
   percentage: number;
   date: string;
   note?: string;
+  priceField?: 'd' | 'yuan' | 'usd' | 'salesPrice';
+  currency?: 'AED' | 'CNY' | 'USD';
+  oldValue?: number;
+  newValue?: number;
+  deltaValue?: number;
 }
 
 export interface ChangeItem {
@@ -1396,7 +1401,7 @@ export interface RegisteredCompany {
   origin?: 'Dubai' | 'China';
   note: string;
   createdAt: string;
-  status?: 'active' | 'preferred' | 'verified';
+  status?: 'active' | 'preferred' | 'verified' | 'archived';
   category?: string;
   rating?: number;
 }
@@ -1534,8 +1539,12 @@ export function normalizeProductKey(str?: string): string {
   return String(str || '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-export function normalizeCargoKey(str?: string): 'by sea' | 'by air' {
-  return String(str || '').trim().toLowerCase().includes('sea') ? 'by sea' : 'by air';
+export function normalizeCargoKey(str?: string): string {
+  const s = String(str || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!s) return '';
+  if (s === 'sea' || s === 'by sea' || s.includes('by sea')) return 'by sea';
+  if (s === 'air' || s === 'by air' || s.includes('by air')) return 'by air';
+  return s;
 }
 
 export function getPartCompositeKey(

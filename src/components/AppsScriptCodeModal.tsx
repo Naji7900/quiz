@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Code2, Copy, Check, X, ExternalLink, Sparkles, BookOpen } from 'lucide-react';
-import { GoogleSheetsService } from '../services/googleSheetsService';
+import { GoogleSheetsService, DEFAULT_SPREADSHEET_ID } from '../services/googleSheetsService';
 import { sound } from '../services/soundService';
 
 interface AppsScriptCodeModalProps {
@@ -12,7 +12,7 @@ interface AppsScriptCodeModalProps {
 export const AppsScriptCodeModal: React.FC<AppsScriptCodeModalProps> = ({
   isOpen,
   onClose,
-  spreadsheetId = '1zNmNffLiaPrgWVzwLgn52pEV2HsagMVtGeQEthIpmow'
+  spreadsheetId = DEFAULT_SPREADSHEET_ID
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -62,7 +62,7 @@ export const AppsScriptCodeModal: React.FC<AppsScriptCodeModalProps> = ({
         <div className="p-4 bg-[#070b14] border-b border-slate-800 text-xs text-slate-300 space-y-2 shrink-0">
           <div className="flex items-center gap-1.5 text-cyan-400 font-bold uppercase tracking-wider text-[11px]">
             <BookOpen className="w-3.5 h-3.5" />
-            <span>4 Simple Steps (How to Install):</span>
+            <span>4 Simple Steps (How to Install &amp; Secure):</span>
           </div>
           <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px] text-slate-300">
             <li className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
@@ -70,16 +70,16 @@ export const AppsScriptCodeModal: React.FC<AppsScriptCodeModalProps> = ({
               Open Google Sheets and click <span className="text-cyan-300">Extensions &gt; Apps Script</span>.
             </li>
             <li className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
-              <strong className="text-white block mb-0.5">2. Paste Code</strong>
-              Delete the existing code, paste this script, and click <span className="text-cyan-300">Save (Disk icon)</span>.
+              <strong className="text-white block mb-0.5">2. Paste &amp; Triggers</strong>
+              Paste all of <span className="font-mono text-cyan-300">Code.gs</span>, save, then run <span className="font-mono text-cyan-300">installTriggers()</span> once to enable Sheet edits, 2-way category sync &amp; <span className="font-mono text-purple-300">PRICE SNAPSHOTS</span>.
             </li>
             <li className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
-              <strong className="text-white block mb-0.5">3. Deploy as Web App</strong>
-              Click <span className="text-cyan-300">Deploy &gt; Manage deployments &gt; Edit (or New deployment)</span>, then select <span className="text-cyan-300">Web app</span>.
+              <strong className="text-white block mb-0.5">3. Required Secret</strong>
+              In <span className="text-cyan-300">Project Settings &gt; Script Properties</span>, add <span className="font-mono text-amber-300">APPS_SCRIPT_SECRET</span> matching server <span className="font-mono text-amber-300">APPS_SCRIPT_SHARED_SECRET</span> (required before requests work).
             </li>
             <li className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
-              <strong className="text-emerald-400 block mb-0.5">4. Anyone Access</strong>
-              Select <span className="text-emerald-400 font-bold">Who has access: Anyone</span>, click Deploy, and copy the link ending with <span className="font-mono text-cyan-300">/exec</span>!
+              <strong className="text-emerald-400 block mb-0.5">4. Deploy Web App</strong>
+              Deploy &gt; <span className="text-emerald-400 font-bold">Execute as: Me</span> &amp; <span className="text-emerald-400 font-bold">Who has access: Anyone</span>, then copy the <span className="font-mono text-cyan-300">/exec</span> link.
             </li>
           </ol>
         </div>

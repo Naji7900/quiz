@@ -887,7 +887,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
                 >
                   
                   {/* Slot Top Bar: Product Dropdown Switcher, Quick Camera & Zoom Tool */}
-                  <div className="p-3 sm:p-3.5 bg-[#070c18] border-b border-slate-800 flex items-center justify-between gap-2">
+                  <div className="p-2.5 sm:p-3.5 bg-[#070c18] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                     
                     {/* Screen Selector Dropdown & Slot Back/Next Buttons */}
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -1001,7 +1001,7 @@ export const PhotosView: React.FC<PhotosViewProps> = ({
                     className={`relative w-full overflow-hidden bg-[#050811] flex items-center justify-center select-none ${
                       isDraggingThisSlot ? 'cursor-grabbing' : 'cursor-grab'
                     } ${
-                      compareMode === '1x' ? 'h-[620px] lg:h-[720px]' : 'h-[480px] lg:h-[580px]'
+                      compareMode === '1x' ? 'h-[380px] sm:h-[520px] lg:h-[720px]' : 'h-[320px] sm:h-[440px] lg:h-[580px]'
                     }`}
                   >
                     

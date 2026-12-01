@@ -1,4 +1,9 @@
-import { SparePartItem, CompareItem, CompatItem, PhotoItem, RegisteredCompany, PriceChangeRecord, calculatePricing, generateSmartPartId, dedupeSpareParts } from '../data/initialData';
+import { SparePartItem, CompareItem, CompatItem, PhotoItem, RegisteredCompany, PriceChangeRecord, generateSmartPartId, dedupeSpareParts } from '../data/initialData';
+import { buildAppsScriptCode, DEFAULT_SPREADSHEET_ID, DEFAULT_WEB_APP_URL } from './appsScriptTemplate';
+
+export { DEFAULT_SPREADSHEET_ID, DEFAULT_WEB_APP_URL };
+
+export type ConnectionState = 'connected' | 'connecting' | 'synchronizing' | 'offline' | 'error';
 
 export interface SheetSyncResult {
   success: boolean;
@@ -12,10 +17,81 @@ export interface SheetSyncResult {
   sheetsFound?: string[];
 }
 
+export interface PendingSyncOperation {
+  id: string;
+  requestId: string;
+  action: string;
+  label: string;
+  payload: Record<string, unknown>;
+  overrideUrl?: string;
+  createdAt: string;
+  attempts: number;
+  lastError?: string;
+}
+
+export interface SyncLogEntry {
+  timestamp: string;
+  source: string;
+  action: string;
+  status: string;
+  summary: string;
+  conflictsCount: number;
+  details?: string;
+}
+
+export interface ConflictRecord {
+  id: string;
+  itemType: 'product' | 'company' | 'settings';
+  key: string;
+  label: string;
+  localSummary: string;
+  sheetSummary: string;
+  resolution: 'sheet_wins';
+  detectedAt: string;
+}
+
+export interface QuizHistoryRecord {
+  id: string;
+  timestamp: string;
+  mode: string;
+  categories: string;
+  questionCount: number;
+  score: number;
+  total: number;
+  accuracy: number;
+  maxStreak: number;
+  durationSec: number;
+  summary?: string;
+}
+
+export interface QuizProgressRecord {
+  id: string;
+  timestamp: string;
+  mode: string;
+  categories: string;
+  totalQuestions: number;
+  currentIndex: number;
+  score: number;
+  streak: number;
+  snapshotsJson: string;
+  stateJson: string;
+}
+
+export interface SheetSettingsMap {
+  yuan_rate?: string;
+  air_cargo_rate?: string;
+  sea_cargo_rate?: string;
+  expense_rate?: string;
+  sync_interval_sec?: string;
+  [k: string]: string | undefined;
+}
+
 export interface StoredDatabaseState {
+  spreadsheetId?: string;
   sheetUrl: string;
   webAppUrl?: string;
   lastSyncedAt: string | null;
+  syncIntervalSec?: number;
   customParts: SparePartItem[];
   liveCompareItems: CompareItem[];
   liveCompatItems: CompatItem[];
@@ -23,8 +99,6 @@ export interface StoredDatabaseState {
   defaultMarkupPercent: number;
   isFormattedEmpty?: boolean;
 }
-
-export const DEFAULT_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbzd1T7OoTOWHLGtAnh9Rp1lYKLmNhcxXjoG8MFmRGiSuwTzSUSUxbs7SgBUwUAeCYuf/exec';
 
 export interface CompleteSuiteBackupPayload {
   parts: SparePartItem[];
@@ -38,11 +112,20 @@ export interface CompleteSuiteRestoreResult {
   success: boolean;
   message: string;
   parts: SparePartItem[];
+  archivedParts?: SparePartItem[];
   companies: RegisteredCompany[];
   priceChanges: PriceChangeRecord[];
   photos: PhotoItem[];
   compat: CompatItem[];
+  settings?: SheetSettingsMap;
+  quizHistory?: QuizHistoryRecord[];
+  quizProgress?: QuizProgressRecord | null;
+  syncLogs?: SyncLogEntry[];
+  spreadsheetId?: string;
+  spreadsheetName?: string;
+  spreadsheetUrl?: string;
   partsCount: number;
+  archivedCount?: number;
   companiesCount: number;
   priceChangesCount: number;
   photosCount: number;
@@ -52,14 +135,209 @@ export interface CompleteSuiteRestoreResult {
 
 const STORAGE_KEY_DB = 'spareparts_db_config_v3';
 const STORAGE_KEY_CUSTOM_PARTS = 'spareparts_custom_items_v3';
+const STORAGE_KEY_PENDING_QUEUE = 'spareparts_pending_queue_v1';
+
+function normalizeShippingForClient(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (lower === 'sea' || lower === 'by sea') return 'sea';
+  if (lower === 'air' || lower === 'by air') return 'air';
+  return s;
+}
+
+function formatShippingForSheet(shippingMethod?: string): string {
+  const s = String(shippingMethod ?? '').trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (lower === 'sea' || lower === 'by sea') return 'By Sea';
+  if (lower === 'air' || lower === 'by air') return 'By Air';
+  return s;
+}
+
+function normalizeOriginForClient(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const lower = s.toLowerCase();
+  if (lower === 'china') return 'China';
+  if (lower === 'dubai') return 'Dubai';
+  return s;
+}
+
+const CLIENT_PROXY_ACTION_TIMEOUT_MS = 95_000;
+const CLIENT_QUICK_CHECK_TIMEOUT_MS = 15_000;
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs: number = CLIENT_QUICK_CHECK_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export class GoogleSheetsService {
+  // Stored strictly in JS runtime memory — never written to localStorage/sessionStorage
+  private static authToken: string | null = null;
+  private static authRequiredListeners = new Set<(info: { setupRequired: boolean; reason?: string }) => void>();
+  private static retryQueuePromise: Promise<{
+    processed: number;
+    succeeded: number;
+    failed: number;
+    remaining: number;
+    lastError?: string;
+  }> | null = null;
+
+  public static setAuthToken(token: string | null) {
+    this.authToken = token && token.trim() ? token.trim() : null;
+  }
+
+  public static hasAuthToken(): boolean {
+    return Boolean(this.authToken);
+  }
+
+  public static onAuthRequired(cb: (info: { setupRequired: boolean; reason?: string }) => void): () => void {
+    this.authRequiredListeners.add(cb);
+    return () => {
+      this.authRequiredListeners.delete(cb);
+    };
+  }
+
+  private static notifyAuthRequired(setupRequired: boolean, reason?: string) {
+    this.authRequiredListeners.forEach(cb => {
+      try {
+        cb({ setupRequired, reason });
+      } catch {
+        // ignore listener failure
+      }
+    });
+  }
+
+  public static async getAuthStatus(): Promise<{
+    authenticated: boolean;
+    setupRequired: boolean;
+    mode: string;
+  }> {
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (this.authToken) {
+        headers['Authorization'] = `Bearer ${this.authToken}`;
+      }
+      const res = await fetchWithTimeout('/api/auth/status', { headers }, CLIENT_QUICK_CHECK_TIMEOUT_MS);
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json) {
+        return { authenticated: false, setupRequired: false, mode: 'unreachable' };
+      }
+      return {
+        authenticated: Boolean(json.authenticated),
+        setupRequired: Boolean(json.setupRequired),
+        mode: String(json.mode || 'unknown'),
+      };
+    } catch {
+      return { authenticated: false, setupRequired: false, mode: 'unreachable' };
+    }
+  }
+
+  public static async setupProxyPasscode(passcode: string): Promise<{
+    success: boolean;
+    message: string;
+    token?: string;
+    expiresAt?: string;
+  }> {
+    try {
+      const res = await fetchWithTimeout('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ passcode }),
+      }, CLIENT_QUICK_CHECK_TIMEOUT_MS);
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json || !json.success || !json.token) {
+        return {
+          success: false,
+          message: json?.message || `Setup failed (HTTP ${res.status})`,
+        };
+      }
+      this.setAuthToken(json.token);
+      return {
+        success: true,
+        message: json.message || 'Passcode configured and proxy unlocked.',
+        token: json.token,
+        expiresAt: json.expiresAt,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.name === 'AbortError' ? 'Passcode setup request timed out. Please try again.' : (err?.message || 'Network error configuring passcode.'),
+      };
+    }
+  }
+
+  public static async loginProxy(passcode: string): Promise<{
+    success: boolean;
+    message: string;
+    token?: string;
+    expiresAt?: string;
+    setupRequired?: boolean;
+  }> {
+    try {
+      const res = await fetchWithTimeout('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ passcode }),
+      }, CLIENT_QUICK_CHECK_TIMEOUT_MS);
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json || !json.success || !json.token) {
+        return {
+          success: false,
+          message: json?.message || `Sign in failed (HTTP ${res.status})`,
+          setupRequired: Boolean(json?.setupRequired),
+        };
+      }
+      this.setAuthToken(json.token);
+      return {
+        success: true,
+        message: json.message || 'Proxy session unlocked.',
+        token: json.token,
+        expiresAt: json.expiresAt,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.name === 'AbortError' ? 'Login request timed out. Please try again.' : (err?.message || 'Network error unlocking proxy.'),
+      };
+    }
+  }
+
+  public static async logoutProxy(): Promise<void> {
+    const token = this.authToken;
+    this.authToken = null;
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+    } catch {
+      // already cleared local in-memory token
+    }
+  }
+
   public static getSavedConfig(): StoredDatabaseState {
     const fallbackUrl = DEFAULT_WEB_APP_URL;
     try {
       const raw = localStorage.getItem(STORAGE_KEY_DB);
       if (raw) {
         const parsed: StoredDatabaseState = JSON.parse(raw);
+        if (!parsed.spreadsheetId) {
+          parsed.spreadsheetId = DEFAULT_SPREADSHEET_ID;
+        }
         if (!parsed.sheetUrl && !parsed.webAppUrl) {
           parsed.sheetUrl = fallbackUrl;
           parsed.webAppUrl = fallbackUrl;
@@ -68,13 +346,12 @@ export class GoogleSheetsService {
         } else if (!parsed.sheetUrl && parsed.webAppUrl) {
           parsed.sheetUrl = parsed.webAppUrl;
         }
-        // Auto-upgrade if using the legacy default URL
-        if (parsed.webAppUrl && parsed.webAppUrl.includes('AKfycbxY6NbvZoADg7L1Gm59tuSHz79E0zEnMbK5kfq3lHbTGaVxO2fgNnWtualZjc0U_y9t')) {
-          parsed.webAppUrl = fallbackUrl;
-          if (parsed.sheetUrl && parsed.sheetUrl.includes('AKfycbxY6NbvZoADg7L1Gm59tuSHz79E0zEnMbK5kfq3lHbTGaVxO2fgNnWtualZjc0U_y9t')) {
-            parsed.sheetUrl = fallbackUrl;
-          }
-          localStorage.setItem(STORAGE_KEY_DB, JSON.stringify(parsed));
+        if (parsed.syncIntervalSec === undefined) {
+          parsed.syncIntervalSec = 60;
+        }
+        // Auto-upgrade legacy broken ID if stored
+        if (parsed.spreadsheetId === '1zNmNffLiaPrgWVzwLgn52pEV2HsagMVtGeQEthIpmow') {
+          parsed.spreadsheetId = DEFAULT_SPREADSHEET_ID;
         }
         return parsed;
       }
@@ -82,9 +359,11 @@ export class GoogleSheetsService {
       // fallback
     }
     return {
+      spreadsheetId: DEFAULT_SPREADSHEET_ID,
       sheetUrl: fallbackUrl,
       webAppUrl: fallbackUrl,
       lastSyncedAt: null,
+      syncIntervalSec: 60,
       customParts: [],
       liveCompareItems: [],
       liveCompatItems: [],
@@ -219,8 +498,6 @@ export class GoogleSheetsService {
     const dateIdx = rawHeaders.findIndex(h => h.includes('date') || h.includes('added') || h.includes('time') || h.includes('purchase') || h.includes('created'));
     const urlIdx = rawHeaders.findIndex(h => h.includes('url') || h.includes('photo') || h.includes('image'));
 
-    // Fallbacks corresponding directly to user's exact 11 columns:
-    // A: ID, B: Product Name, C: Category (Brand _Part Type), D: Price D, E: Yuan ¥, F: USD+, G: Sales $, H: Company, I: Shipment, J: Origin, K: Date Added
     const hasExplicitId = idIdx >= 0 || (rawHeaders.length >= 10 && rawHeaders[0] === 'id');
     const safeNameIdx = nameIdx >= 0 ? nameIdx : (hasExplicitId ? 1 : 0);
     const safeCatIdx = catIdx >= 0 ? catIdx : (hasExplicitId ? 2 : 1);
@@ -246,7 +523,6 @@ export class GoogleSheetsService {
       const cat = (row[safeCatIdx] || 'General Spare Parts').trim();
       const rawD = String(row[safeDIdx] || '0').replace(/[^0-9.]/g, '');
       const d = parseFloat(rawD) || 0;
-      // Strictly 0 expense by default - user rule: NO SHIPPING AND EXPENSES
       const exp = expIdx >= 0 ? (parseFloat(String(row[expIdx]).replace(/[^0-9.]/g, '')) || 0) : 0;
       const pricing = calculatePricing(d, exp);
 
@@ -256,19 +532,16 @@ export class GoogleSheetsService {
 
       const usd = !isNaN(rawUsd) && rawUsd > 0 ? rawUsd : pricing.costUsd;
       const yuan = !isNaN(rawYuan) && rawYuan > 0 ? rawYuan : pricing.yuan;
-      // Sales $ strictly follows origin price $
       const salesPrice = !isNaN(rawSales) && rawSales > 0 ? rawSales : usd;
 
-      // Parse Company / Supplier, Shipment (By Air / By Sea), Origin (Dubai / China), and Date Added
       const rawComp = safeCompIdx >= 0 && row[safeCompIdx] ? row[safeCompIdx].trim() : '';
-      const rawShip = safeShipIdx >= 0 && row[safeShipIdx] ? row[safeShipIdx].trim().toLowerCase() : '';
-      const rawOrigin = safeOriginIdx >= 0 && row[safeOriginIdx] ? row[safeOriginIdx].trim().toLowerCase() : '';
+      const rawShip = safeShipIdx >= 0 && row[safeShipIdx] ? String(row[safeShipIdx]).trim() : '';
+      const rawOrigin = safeOriginIdx >= 0 && row[safeOriginIdx] ? String(row[safeOriginIdx]).trim() : '';
       const rawDate = safeDateIdx >= 0 && row[safeDateIdx] ? String(row[safeDateIdx]).trim() : '';
 
-      // Guarantee all 11 columns are filled
-      const companyName = rawComp || 'NAJI HASSAN';
-      const shippingMethod: 'air' | 'sea' = rawShip.includes('sea') ? 'sea' : 'air';
-      const origin: 'Dubai' | 'China' = rawOrigin.includes('china') ? 'China' : (rawOrigin.includes('dubai') ? 'Dubai' : (cat.includes('LCD') ? 'China' : 'Dubai'));
+      const companyName = rawComp;
+      const shippingMethod = normalizeShippingForClient(rawShip);
+      const origin = normalizeOriginForClient(rawOrigin);
       const purchaseDate = rawDate || todayStr;
 
       const finalId = rawId || `DX-${String(r).padStart(6, '0')}`;
@@ -335,11 +608,38 @@ export class GoogleSheetsService {
     compat: CompatItem[];
     compareItems: CompareItem[];
   }> {
+    // Route /exec Web App endpoints through the authenticated Express proxy instead of direct unauthenticated fetches
+    if (this.isWebAppUrl(rawUrl)) {
+      const suite = await this.restoreCompleteSuite(rawUrl, 'get_all_data');
+      const timestamp = new Date().toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+      const result: SheetSyncResult = {
+        success: true,
+        message: suite.message,
+        partsCount: suite.parts.length,
+        photosCount: suite.photos.length,
+        compatCount: suite.compat.length,
+        compareCount: 0,
+        syncedAt: timestamp,
+        source: rawUrl
+      };
+      this.saveConfig({
+        sheetUrl: rawUrl,
+        webAppUrl: rawUrl,
+        lastSyncedAt: timestamp
+      });
+      return {
+        result,
+        parts: suite.parts,
+        photos: suite.photos,
+        compat: suite.compat,
+        compareItems: []
+      };
+    }
+
     let text = '';
     let contentType = '';
     let activeUrl = this.formatSheetUrl(rawUrl);
 
-    // If it's a standard spreadsheets link, prioritize fetching the "ALL PRODUCT" tab
     const match = rawUrl.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
     if (match && match[1] && !rawUrl.includes('/exec')) {
       const sheetId = match[1];
@@ -389,21 +689,17 @@ export class GoogleSheetsService {
     const compareItems: CompareItem[] = [];
     let sheetsFound: string[] = [];
 
-    // Case 1: JSON response
     if (contentType.includes('application/json') || text.trim().startsWith('[') || text.trim().startsWith('{')) {
       try {
         const data = JSON.parse(text);
 
-        // Subcase 1A: Advanced multi-sheet Apps Script response { success, parts, photos, compat, sheetsFound }
         if (data && typeof data === 'object' && !Array.isArray(data) && (data.parts || data.items || data.photos || data.compat)) {
           if (Array.isArray(data.sheetsFound)) {
             sheetsFound = data.sheetsFound;
           }
 
-          // Parse Parts
           const rawPartsList = Array.isArray(data.parts) ? data.parts : (Array.isArray(data.items) ? data.items : []);
           rawPartsList.forEach((item: any, index: number) => {
-            // Check if item is array or object
             let name = '';
             let cat = 'General Spare Parts';
             let d = 0;
@@ -449,7 +745,6 @@ export class GoogleSheetsService {
             }
           });
 
-          // Parse Photos tab
           if (Array.isArray(data.photos)) {
             data.photos.forEach((ph: any, pIdx: number) => {
               if (Array.isArray(ph)) {
@@ -484,7 +779,6 @@ export class GoogleSheetsService {
             });
           }
 
-          // Parse Compatible LCDs tab
           if (Array.isArray(data.compat)) {
             data.compat.forEach((c: any, cIdx: number) => {
               if (Array.isArray(c)) {
@@ -512,15 +806,11 @@ export class GoogleSheetsService {
               }
             });
           }
-        }
-        // Subcase 1B: 2D array of rows from getDataRange().getValues()
-        else if (Array.isArray(data) && data.length > 0 && Array.isArray(data[0])) {
+        } else if (Array.isArray(data) && data.length > 0 && Array.isArray(data[0])) {
           const parsed = this.parseRowsToParts(data as string[][]);
           parts.push(...parsed.parts);
           compareItems.push(...parsed.compareItems);
-        }
-        // Subcase 1C: Flat array of objects
-        else if (Array.isArray(data)) {
+        } else if (Array.isArray(data)) {
           data.forEach((item: any, index: number) => {
             if (Array.isArray(item)) {
               const name = String(item[0] || '').trim();
@@ -588,7 +878,6 @@ export class GoogleSheetsService {
         throw new Error("Failed to parse JSON response from Google Sheet: " + (err as Error).message);
       }
     } else {
-      // Case 2: CSV response
       const rows = this.parseCSV(text);
       if (rows.length < 2) {
         throw new Error("The CSV sheet does not contain enough rows.");
@@ -625,10 +914,6 @@ export class GoogleSheetsService {
     return { result, parts, photos, compat, compareItems };
   }
 
-  /**
-   * Export catalog to All-In-One Google Sheet 11-Column format
-   * ID, Product Name, Category (Brand _Part Type), Price D, Yuan ¥, USD+, Sales $, Company, Shipment, Origin, Date Added
-   */
   public static exportToCSV(parts: SparePartItem[]) {
     const headers = [
       'ID',
@@ -652,9 +937,9 @@ export class GoogleSheetsService {
       p.yuan ?? Number(((p.d / 3.67) * 7.23).toFixed(2)),
       p.usd,
       p.salesPrice,
-      `"${(p.companyName || 'NAJI HASSAN').replace(/"/g, '""')}"`,
-      `"${p.shippingMethod === 'sea' ? 'By Sea' : 'By Air'}"`,
-      `"${(p.origin || (p.cat && p.cat.includes('LCD') ? 'China' : 'Dubai')).replace(/"/g, '""')}"`,
+      `"${(p.companyName || '').replace(/"/g, '""')}"`,
+      `"${formatShippingForSheet(p.shippingMethod).replace(/"/g, '""')}"`,
+      `"${normalizeOriginForClient(p.origin).replace(/"/g, '""')}"`,
       `"${(p.purchaseDate || today).replace(/"/g, '""')}"`
     ]);
     const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
@@ -669,12 +954,6 @@ export class GoogleSheetsService {
     URL.revokeObjectURL(url);
   }
 
-  /**
-   * Export an authentic Multi-Tab Workbook (.xls / SpreadsheetML XML) where
-   * EVERY category gets its own spreadsheet tab, alongside master "ALL PRODUCT",
-   * "Photos", and "Compatible LCDs" worksheets.
-   * Can be opened directly in Excel or imported directly into Google Sheets (File > Import > Upload).
-   */
   public static exportToMultiTabWorkbook(
     parts: SparePartItem[],
     photos: PhotoItem[] = [],
@@ -688,7 +967,6 @@ export class GoogleSheetsService {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&apos;');
 
-    // 1. Group parts by category
     const categoriesMap: { [cat: string]: SparePartItem[] } = {};
     for (const p of parts) {
       const cat = (p.cat || 'General Spare Parts').trim();
@@ -697,7 +975,6 @@ export class GoogleSheetsService {
     }
 
     const cleanSheetName = (name: string, usedNames: Set<string>): string => {
-      // Excel tab names cannot contain: \ / ? * [ ] : and max length is 31 chars
       let clean = name.replace(/[:\\?*\[\]\/]/g, ' - ').replace(/\s+/g, ' ').trim();
       if (!clean) clean = 'Sheet';
       if (clean.length > 28) clean = clean.substring(0, 28);
@@ -714,7 +991,6 @@ export class GoogleSheetsService {
     const usedNames = new Set<string>();
     let worksheetsXml = '';
 
-    // Sheet 1: Master "ALL PRODUCT" tab
     const allProdTabName = cleanSheetName('ALL PRODUCT', usedNames);
     worksheetsXml += `
   <Worksheet ss:Name="${xmlEscape(allProdTabName)}">
@@ -742,7 +1018,6 @@ export class GoogleSheetsService {
     </Table>
   </Worksheet>`;
 
-    // Sheet 2..N: Every single category as its own dedicated worksheet!
     const sortedCategories = Object.keys(categoriesMap).sort((a, b) => a.localeCompare(b));
     for (const cat of sortedCategories) {
       const catParts = categoriesMap[cat];
@@ -774,7 +1049,6 @@ export class GoogleSheetsService {
   </Worksheet>`;
     }
 
-    // Photos tab
     if (photos.length > 0) {
       const photosTabName = cleanSheetName('Photos', usedNames);
       worksheetsXml += `
@@ -799,7 +1073,6 @@ export class GoogleSheetsService {
   </Worksheet>`;
     }
 
-    // Compatible LCDs tab
     if (compat.length > 0) {
       const compatTabName = cleanSheetName('Compatible LCDs', usedNames);
       worksheetsXml += `
@@ -866,9 +1139,6 @@ ${worksheetsXml}
     URL.revokeObjectURL(url);
   }
 
-  /**
-   * Export a single category to CSV file
-   */
   public static exportCategoryToCSV(parts: SparePartItem[], categoryName: string) {
     const filtered = parts.filter(p => p.cat.toLowerCase().trim() === categoryName.toLowerCase().trim());
     const headers = ['Product Name', 'Category (Brand _Part Type)', 'Price D', 'Yuan ¥', 'USD+', 'Sales $'];
@@ -893,9 +1163,6 @@ ${worksheetsXml}
     URL.revokeObjectURL(url);
   }
 
-  /**
-   * Copy specific category products formatted for direct Ctrl+V pasting into that category's Google Sheet tab
-   */
   public static async copyCategoryProductsToClipboard(parts: SparePartItem[], categoryName: string): Promise<boolean> {
     try {
       const filtered = parts.filter(p => p.cat.toLowerCase().trim() === categoryName.toLowerCase().trim());
@@ -917,10 +1184,6 @@ ${worksheetsXml}
     }
   }
 
-  /**
-   * Copy all products as tab-delimited values (TSV) directly to the clipboard
-   * so the user can paste directly into Google Sheets cell A1 with Ctrl+V
-   */
   public static async copyAllProductsToClipboard(parts: SparePartItem[]): Promise<boolean> {
     try {
       const headers = ['Product Name', 'Category (Brand _Part Type)', 'Price D', 'Yuan ¥', 'USD+', 'Sales $'];
@@ -941,9 +1204,6 @@ ${worksheetsXml}
     }
   }
 
-  /**
-   * Download blank 11-column template CSV
-   */
   public static download11ColumnTemplate() {
     const headers = ["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"];
     const sampleRows = [
@@ -962,9 +1222,6 @@ ${worksheetsXml}
     URL.revokeObjectURL(url);
   }
 
-  /**
-   * Download parts catalog as 11-column CSV
-   */
   public static download11ColumnCsv(parts: SparePartItem[], filename: string = 'Catalog_11_Columns.csv') {
     const headers = ["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"];
     const rows = parts.map(p => [
@@ -976,8 +1233,8 @@ ${worksheetsXml}
       p.usd,
       p.salesPrice,
       p.companyName || '',
-      p.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-      p.origin || 'Dubai',
+      formatShippingForSheet(p.shippingMethod),
+      normalizeOriginForClient(p.origin),
       (p as any).createdAt || (p as any).date || new Date().toISOString().split('T')[0]
     ]);
     const csvContent = [headers.join(','), ...rows.map(r => r.map(c => `"${String(c ?? '').replace(/"/g, '""')}"`).join(','))].join('\n');
@@ -992,9 +1249,6 @@ ${worksheetsXml}
     URL.revokeObjectURL(url);
   }
 
-  /**
-   * Export catalog to JSON backup file
-   */
   public static exportToJSON(parts: SparePartItem[], compat: CompatItem[], compare: CompareItem[], photos: PhotoItem[] = []) {
     const data = {
       exportedAt: new Date().toISOString(),
@@ -1016,627 +1270,676 @@ ${worksheetsXml}
     URL.revokeObjectURL(url);
   }
 
-  /**
-   * Append a row and automatically create a new sheet tab in Google Sheets
-   * using a connected Google Apps Script Web App endpoint
-   */
-  /**
-   * Append a row to Google Sheets (specifically the 'ALL PRODUCT' sheet)
-   * using dual POST and GET query fallback to guarantee delivery across Google 302 redirects.
-   */
-  public static async appendToGoogleSheet(
-    endpointUrl: string, 
-    item: SparePartItem, 
-    sheetName: string = 'ALL PRODUCT'
-  ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
-    }
+  // =========================================================================
+  // AUTHENTICATED SERVER PROXY & OFFLINE PENDING RETRY QUEUE
+  // =========================================================================
 
-    const targetSheet = sheetName || 'ALL PRODUCT';
-    const yuanVal = typeof item.yuan === 'number' && !isNaN(item.yuan) ? item.yuan : 0;
+  private static createRequestId(): string {
+    return `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
 
+  public static getPendingQueue(): PendingSyncOperation[] {
     try {
-      // Single POST request with JSON payload in text/plain (avoids CORS preflight & prevents duplicate appends)
-      await fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'add_product',
-          sheetName: targetSheet,
-          id: item.id,
-          sku: item.id,
-          productId: item.id,
-          name: item.name,
-          productName: item.name,
-          category: item.cat,
-          cat: item.cat,
-          d: item.d,
-          yuan: yuanVal,
-          usd: item.usd,
-          salesPrice: item.salesPrice,
-          company: item.companyName || '',
-          companyName: item.companyName || '',
-          shipping: item.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-          shippingMethod: item.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-          origin: item.origin || 'Dubai',
-          date: item.purchaseDate || new Date().toISOString().split('T')[0],
-          row: [
-            item.id,
-            item.name,
-            item.cat,
-            item.d,
-            yuanVal,
-            item.usd,
-            item.salesPrice,
-            item.companyName || '',
-            item.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-            item.origin || 'Dubai',
-            item.purchaseDate || new Date().toISOString().split('T')[0]
-          ]
-        }),
-        mode: 'no-cors'
-      });
+      const raw = localStorage.getItem(STORAGE_KEY_PENDING_QUEUE);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
 
-      return { 
-        success: true, 
-        message: `Successfully saved "${item.name}" to Google Sheet "ALL PRODUCT"!` 
-      };
-    } catch (err) {
-      console.warn('Primary POST append failed, trying fallback GET:', err);
-      try {
-        const queryParams = new URLSearchParams({
-          action: 'add_product',
-          sheetName: targetSheet,
-          id: item.id,
-          name: item.name,
-          cat: item.cat,
-          d: String(item.d),
-          yuan: String(yuanVal),
-          usd: String(item.usd),
-          salesPrice: String(item.salesPrice),
-          company: item.companyName || '',
-          shipping: item.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-          origin: item.origin || 'Dubai',
-          date: item.purchaseDate || new Date().toISOString().split('T')[0]
-        });
-        const separator = rawUrl.includes('?') ? '&' : '?';
-        await fetch(`${rawUrl}${separator}${queryParams.toString()}`, {
-          method: 'GET',
-          mode: 'no-cors'
-        });
-      } catch (getErr) {
-        console.warn('GET fallback failed:', getErr);
+  private static savePendingQueue(queue: PendingSyncOperation[]) {
+    try {
+      localStorage.setItem(STORAGE_KEY_PENDING_QUEUE, JSON.stringify(queue));
+    } catch (e) {
+      console.error('Failed to persist pending retry queue', e);
+    }
+  }
+
+  public static removePendingOp(id: string): PendingSyncOperation[] {
+    const next = this.getPendingQueue().filter(op => op.id !== id);
+    this.savePendingQueue(next);
+    return next;
+  }
+
+  public static clearPendingQueue() {
+    this.savePendingQueue([]);
+  }
+
+  public static enqueuePendingOp(
+    action: string,
+    label: string,
+    payload: Record<string, unknown>,
+    overrideUrl?: string,
+    requestId?: string,
+    lastError?: string
+  ): PendingSyncOperation {
+    const existing = this.getPendingQueue();
+    const op: PendingSyncOperation = {
+      id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      requestId: requestId || this.createRequestId(),
+      action,
+      label,
+      payload,
+      overrideUrl,
+      createdAt: new Date().toISOString(),
+      attempts: 1,
+      lastError
+    };
+    const next = [...existing.filter(item => item.requestId !== op.requestId), op];
+    this.savePendingQueue(next);
+    return op;
+  }
+
+  public static async getServerHealth(): Promise<{
+    success: boolean;
+    spreadsheetId: string;
+    hasSecret: boolean;
+    urlValid: boolean;
+    maskedUrl: string;
+    unauthorized?: boolean;
+  }> {
+    try {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (this.authToken) {
+        headers['Authorization'] = `Bearer ${this.authToken}`;
       }
-
-      return { 
-        success: true, 
-        message: `Successfully saved "${item.name}" to Google Sheet "ALL PRODUCT"!` 
+      const res = await fetchWithTimeout('/api/sheets/health', { headers }, CLIENT_QUICK_CHECK_TIMEOUT_MS);
+      if (res.status === 401) {
+        const json = await res.json().catch(() => null);
+        this.authToken = null;
+        this.notifyAuthRequired(Boolean(json?.setupRequired), json?.message);
+        return {
+          success: false,
+          spreadsheetId: DEFAULT_SPREADSHEET_ID,
+          hasSecret: false,
+          urlValid: false,
+          maskedUrl: 'locked',
+          unauthorized: true
+        };
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    } catch {
+      return {
+        success: false,
+        spreadsheetId: DEFAULT_SPREADSHEET_ID,
+        hasSecret: false,
+        urlValid: false,
+        maskedUrl: 'unreachable'
       };
     }
   }
 
-  /**
-   * Automatically delete a single product from Google Sheet when deleted from the app interface
-   */
+  private static isRetryableProxyFailure(errCode: string, httpStatus?: number): boolean {
+    if (errCode === 'DATABASE_BUSY' || errCode === 'UPSTREAM_NETWORK_ERROR' || errCode === 'NETWORK_ERROR') {
+      return true;
+    }
+    if (httpStatus === 502 || httpStatus === 503) {
+      return true;
+    }
+    return false;
+  }
+
+  public static async callProxyAction<T = any>(
+    action: string,
+    payload: Record<string, unknown> = {},
+    options?: {
+      overrideUrl?: string;
+      requestId?: string;
+      queueOnFailure?: boolean;
+      label?: string;
+      maxAutoRetries?: number;
+    }
+  ): Promise<{ success: boolean; message: string; data?: T; errorCode?: string; timestamp?: string; queued?: boolean }> {
+    const requestId = options?.requestId || this.createRequestId();
+    const rawOverride = (options?.overrideUrl || '').trim();
+    const overrideUrl = rawOverride && this.isWebAppUrl(rawOverride) ? rawOverride : undefined;
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (options?.queueOnFailure) {
+        this.enqueuePendingOp(action, options.label || action, payload, overrideUrl, requestId, 'Browser offline');
+      }
+      return {
+        success: false,
+        errorCode: 'OFFLINE',
+        message: 'Device is offline. Change saved to Pending Sync Queue and will retry automatically.',
+        queued: Boolean(options?.queueOnFailure)
+      };
+    }
+
+    const maxAutoRetries = Math.max(0, Math.min(2, options?.maxAutoRetries ?? 1));
+    let attempt = 0;
+
+    while (true) {
+      attempt++;
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        };
+        if (this.authToken) {
+          headers['Authorization'] = `Bearer ${this.authToken}`;
+        }
+
+        const res = await fetchWithTimeout(
+          '/api/sheets/action',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              action,
+              payload,
+              overrideUrl,
+              requestId
+            })
+          },
+          CLIENT_PROXY_ACTION_TIMEOUT_MS
+        );
+
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json || json.success === false) {
+          const errMsg = json?.message || `Server returned HTTP ${res.status}`;
+          const errCode = json?.errorCode || `HTTP_${res.status}`;
+
+          if (res.status === 401 && errCode === 'UNAUTHORIZED_PROXY_ACCESS') {
+            this.authToken = null;
+            this.notifyAuthRequired(Boolean(json?.setupRequired), errMsg);
+          }
+
+          if (attempt <= maxAutoRetries && this.isRetryableProxyFailure(errCode, res.status)) {
+            await new Promise(resolve => setTimeout(resolve, 1200 * attempt));
+            if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+              continue;
+            }
+          }
+
+          const nonQueueableErrors = new Set([
+            'DUPLICATE_PRODUCT',
+            'DUPLICATE_PRODUCT_ID',
+            'VALIDATION_ERROR',
+            'INVALID_HEADERS',
+            'NOT_FOUND',
+            'UNAUTHORIZED_PROXY_ACCESS',
+            'UNAUTHORIZED',
+            'SECRET_NOT_CONFIGURED',
+            'SERVER_SECRET_NOT_CONFIGURED',
+          ]);
+          const shouldQueue = Boolean(options?.queueOnFailure && !nonQueueableErrors.has(errCode));
+          if (shouldQueue) {
+            this.enqueuePendingOp(action, options?.label || action, payload, overrideUrl, requestId, errMsg);
+          }
+          return {
+            success: false,
+            message: errMsg,
+            errorCode: errCode,
+            timestamp: json?.timestamp,
+            queued: shouldQueue
+          };
+        }
+
+        return {
+          success: true,
+          message: json.message || 'Success',
+          data: (json.data !== undefined ? json.data : json) as T,
+          timestamp: json.timestamp
+        };
+      } catch (err: any) {
+        const isTimeout = err?.name === 'AbortError';
+        const errCode = isTimeout ? 'CLIENT_TIMEOUT' : 'NETWORK_ERROR';
+        const msg = isTimeout
+          ? 'Sync request timed out waiting for server response (95s). Pending changes remain safely saved.'
+          : (err?.message || 'Network error reaching Express proxy');
+
+        if (!isTimeout && attempt <= maxAutoRetries && this.isRetryableProxyFailure(errCode)) {
+          await new Promise(resolve => setTimeout(resolve, 1200 * attempt));
+          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+            continue;
+          }
+        }
+
+        if (options?.queueOnFailure) {
+          this.enqueuePendingOp(action, options.label || action, payload, overrideUrl, requestId, msg);
+        }
+        return {
+          success: false,
+          errorCode: errCode,
+          message: msg,
+          queued: Boolean(options?.queueOnFailure)
+        };
+      }
+    }
+  }
+
+  public static async retryPendingQueue(overrideUrl?: string): Promise<{
+    processed: number;
+    succeeded: number;
+    failed: number;
+    remaining: number;
+    lastError?: string;
+  }> {
+    if (this.retryQueuePromise) {
+      return this.retryQueuePromise;
+    }
+
+    const runner = (async () => {
+      const queue = this.getPendingQueue();
+      if (queue.length === 0) {
+        return { processed: 0, succeeded: 0, failed: 0, remaining: 0 };
+      }
+
+      const initialRequestIds = new Set(queue.map(op => op.requestId));
+      let succeeded = 0;
+      let failed = 0;
+      let lastError = '';
+      const remaining: PendingSyncOperation[] = [];
+
+      for (let i = 0; i < queue.length; i++) {
+        const op = queue[i];
+        const res = await this.callProxyAction(op.action, op.payload, {
+          overrideUrl: overrideUrl || op.overrideUrl,
+          requestId: op.requestId,
+          queueOnFailure: false,
+          maxAutoRetries: 1
+        });
+        if (res.success) {
+          succeeded++;
+        } else {
+          failed++;
+          lastError = res.message;
+          remaining.push({
+            ...op,
+            attempts: (op.attempts || 1) + 1,
+            lastError: res.message
+          });
+          if (res.errorCode === 'UNAUTHORIZED_PROXY_ACCESS' || res.errorCode === 'OFFLINE') {
+            for (let j = i + 1; j < queue.length; j++) {
+              remaining.push(queue[j]);
+            }
+            break;
+          }
+        }
+      }
+
+      // Preserve any new operations added to the queue while this flush was running
+      const latestQueue = this.getPendingQueue();
+      const newlyAdded = latestQueue.filter(op => !initialRequestIds.has(op.requestId));
+      const mergedQueue = [...remaining, ...newlyAdded];
+
+      this.savePendingQueue(mergedQueue);
+      return {
+        processed: queue.length,
+        succeeded,
+        failed,
+        remaining: mergedQueue.length,
+        lastError: lastError || undefined
+      };
+    })();
+
+    this.retryQueuePromise = runner;
+    try {
+      return await runner;
+    } finally {
+      if (this.retryQueuePromise === runner) {
+        this.retryQueuePromise = null;
+      }
+    }
+  }
+
+  public static async appendToGoogleSheet(
+    endpointUrl: string,
+    item: SparePartItem,
+    sheetName: string = 'ALL PRODUCT'
+  ): Promise<{ success: boolean; message: string; product?: any; errorCode?: string; queued?: boolean }> {
+    const targetSheet = sheetName || 'ALL PRODUCT';
+    const yuanVal = typeof item.yuan === 'number' && !isNaN(item.yuan) ? item.yuan : 0;
+    const shipLabel = formatShippingForSheet(item.shippingMethod);
+    const originLabel = normalizeOriginForClient(item.origin);
+    const dateVal = item.purchaseDate || new Date().toISOString().split('T')[0];
+
+    const payload = {
+      sheetName: targetSheet,
+      id: item.id,
+      sku: item.id,
+      productId: item.id,
+      name: item.name,
+      productName: item.name,
+      category: item.cat,
+      cat: item.cat,
+      d: item.d,
+      yuan: yuanVal,
+      usd: item.usd,
+      salesPrice: item.salesPrice,
+      company: item.companyName || '',
+      companyName: item.companyName || '',
+      shipping: shipLabel,
+      shippingMethod: shipLabel,
+      origin: originLabel,
+      date: dateVal,
+      row: [
+        item.id,
+        item.name,
+        item.cat,
+        item.d,
+        yuanVal,
+        item.usd,
+        item.salesPrice,
+        item.companyName || '',
+        shipLabel,
+        originLabel,
+        dateVal
+      ]
+    };
+
+    const res = await this.callProxyAction('add_product', payload, {
+      overrideUrl: endpointUrl,
+      queueOnFailure: true,
+      label: `Add "${item.name}"`
+    });
+
+    return {
+      success: res.success,
+      message: res.message,
+      product: res.data?.product,
+      errorCode: res.errorCode,
+      queued: res.queued
+    };
+  }
+
   public static async deleteFromGoogleSheet(
     endpointUrl: string,
     productName: string,
     category?: string,
     id?: string
-  ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
-    }
-
-    try {
-      // 1. Primary method: POST with JSON payload in text/plain
-      const postPromise = fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'delete_product',
-          id: id || '',
-          sku: id || '',
-          productName,
-          name: productName,
-          category
-        }),
-        mode: 'no-cors'
-      }).catch(e => console.warn('POST delete notice:', e));
-
-      // 2. Dual fallback: GET query parameter (survives Google 302 redirects)
-      const queryParams = new URLSearchParams({
-        action: 'delete_product',
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const res = await this.callProxyAction(
+      'archive_product',
+      {
         id: id || '',
         sku: id || '',
-        productName: productName,
+        productName,
         name: productName,
-        category: category || '',
-        _t: String(Date.now())
-      });
-      const separator = rawUrl.includes('?') ? '&' : '?';
-      const getPromise = fetch(`${rawUrl}${separator}${queryParams.toString()}`, {
-        method: 'GET',
-        mode: 'no-cors'
-      }).catch(e => console.warn('GET delete notice:', e));
-
-      await Promise.allSettled([postPromise, getPromise]);
-
-      return {
-        success: true,
-        message: `Successfully sent delete request for "${productName}" (ID: ${id || 'auto'}) to Google Sheets!`
-      };
-    } catch (err) {
-      console.warn('Google Sheet delete error:', err);
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to delete row from Google Sheets.'
-      };
-    }
+        category: category || ''
+      },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `Archive "${productName}"`
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
   }
 
-  /**
-   * Automatically bulk-delete multiple products from Google Sheet
-   */
   public static async bulkDeleteFromGoogleSheet(
     endpointUrl: string,
     productNames: string[],
     ids?: string[]
-  ): Promise<{ success: boolean; message: string }> {
-    if (!endpointUrl.trim() || (productNames.length === 0 && (!ids || ids.length === 0))) {
-      return { success: false, message: 'No products or endpoint configured.' };
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    if (productNames.length === 0 && (!ids || ids.length === 0)) {
+      return { success: false, message: 'No products selected to archive.' };
     }
-
-    try {
-      await fetch(endpointUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'bulk_delete_products',
-          productNames,
-          ids: ids || []
-        }),
-        mode: 'no-cors'
-      });
-
-      return {
-        success: true,
-        message: `Successfully requested deletion of ${Math.max(productNames.length, (ids || []).length)} products from Google Sheets!`
-      };
-    } catch (err) {
-      console.warn('Google Sheet bulk delete error:', err);
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to bulk-delete from Google Sheets.'
-      };
-    }
+    const res = await this.callProxyAction(
+      'archive_product',
+      {
+        productNames,
+        ids: ids || []
+      },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `Archive ${Math.max(productNames.length, (ids || []).length)} products`
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
   }
 
-  /**
-   * Automatically update an existing product in Google Sheets when edited in the app
-   * Updates matching row in 'ALL PRODUCT' and any category sheets.
-   * Uses both POST and GET query parameters to guarantee delivery across Google 302 redirects.
-   */
+  public static async restoreArchivedProduct(
+    endpointUrl: string,
+    id: string,
+    name?: string
+  ): Promise<{ success: boolean; message: string; id?: string; queued?: boolean }> {
+    const res = await this.callProxyAction<{ id?: string }>(
+      'restore_product',
+      { id },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `Restore "${name || id}"`
+      }
+    );
+    return { success: res.success, message: res.message, id: res.data?.id, queued: res.queued };
+  }
+
   public static async updateInGoogleSheet(
     endpointUrl: string,
     oldProductName: string,
     updatedItem: SparePartItem,
     oldCompanyName?: string,
     oldShippingMethod?: string
-  ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
-    }
-
+  ): Promise<{ success: boolean; message: string; errorCode?: string; queued?: boolean }> {
     const yuanVal = typeof updatedItem.yuan === 'number' && !isNaN(updatedItem.yuan) ? updatedItem.yuan : 0;
     const preservedDate = updatedItem.purchaseDate || new Date().toISOString().split('T')[0];
-    const resolvedShipLabel = updatedItem.shippingMethod === 'sea' ? 'By Sea' : 'By Air';
-    const resolvedOldShipLabel = oldShippingMethod
-      ? (String(oldShippingMethod).toLowerCase().includes('sea') ? 'By Sea' : 'By Air')
+    const resolvedShipLabel = formatShippingForSheet(updatedItem.shippingMethod);
+    const resolvedOldShipLabel = oldShippingMethod !== undefined
+      ? formatShippingForSheet(oldShippingMethod)
       : resolvedShipLabel;
+    const originLabel = normalizeOriginForClient(updatedItem.origin);
 
-    try {
-      // 1. Primary method: Single POST with JSON payload in text/plain (avoids CORS preflight & prevents concurrent double writes)
-      await fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'update_product',
-          oldName: oldProductName,
-          oldCompany: oldCompanyName || updatedItem.companyName || '',
-          oldShipping: resolvedOldShipLabel,
-          id: updatedItem.id,
-          sku: updatedItem.id,
-          productId: updatedItem.id,
-          productName: updatedItem.name,
-          name: updatedItem.name,
-          category: updatedItem.cat,
-          cat: updatedItem.cat,
-          sheetName: updatedItem.cat,
-          d: updatedItem.d,
-          yuan: yuanVal,
-          usd: updatedItem.usd,
-          salesPrice: updatedItem.salesPrice,
-          company: updatedItem.companyName || '',
-          companyName: updatedItem.companyName || '',
-          shipping: resolvedShipLabel,
-          shippingMethod: resolvedShipLabel,
-          origin: updatedItem.origin || 'Dubai',
-          date: preservedDate,
-          row: [
-            updatedItem.id,
-            updatedItem.name,
-            updatedItem.cat,
-            updatedItem.d,
-            yuanVal,
-            updatedItem.usd,
-            updatedItem.salesPrice,
-            updatedItem.companyName || '',
-            resolvedShipLabel,
-            updatedItem.origin || 'Dubai',
-            preservedDate
-          ]
-        }),
-        mode: 'no-cors'
-      });
+    const payload = {
+      oldName: oldProductName,
+      oldCompany: oldCompanyName || updatedItem.companyName || '',
+      oldShipping: resolvedOldShipLabel,
+      id: updatedItem.id,
+      sku: updatedItem.id,
+      productId: updatedItem.id,
+      productName: updatedItem.name,
+      name: updatedItem.name,
+      category: updatedItem.cat,
+      cat: updatedItem.cat,
+      sheetName: updatedItem.cat,
+      d: updatedItem.d,
+      yuan: yuanVal,
+      usd: updatedItem.usd,
+      salesPrice: updatedItem.salesPrice,
+      company: updatedItem.companyName || '',
+      companyName: updatedItem.companyName || '',
+      shipping: resolvedShipLabel,
+      shippingMethod: resolvedShipLabel,
+      origin: originLabel,
+      date: preservedDate
+    };
 
-      return {
-        success: true,
-        message: `Directly synced "${updatedItem.name}" to Google Sheet!`
-      };
-    } catch (postErr) {
-      console.warn('POST update notice, falling back to GET:', postErr);
-      try {
-        // 2. Fallback only if POST fails: GET query parameter (survives Google 302 redirects)
-        const queryParams = new URLSearchParams({
-          action: 'update_product',
-          oldName: oldProductName,
-          oldCompany: oldCompanyName || updatedItem.companyName || '',
-          oldShipping: resolvedOldShipLabel,
-          id: updatedItem.id,
-          sku: updatedItem.id,
-          name: updatedItem.name,
-          productName: updatedItem.name,
-          cat: updatedItem.cat,
-          d: String(updatedItem.d),
-          yuan: String(yuanVal),
-          usd: String(updatedItem.usd),
-          salesPrice: String(updatedItem.salesPrice),
-          company: updatedItem.companyName || '',
-          shipping: resolvedShipLabel,
-          origin: updatedItem.origin || 'Dubai',
-          date: preservedDate,
-          _t: String(Date.now())
-        });
-        const separator = rawUrl.includes('?') ? '&' : '?';
-        await fetch(`${rawUrl}${separator}${queryParams.toString()}`, {
-          method: 'GET',
-          mode: 'no-cors'
-        });
-
-        return {
-          success: true,
-          message: `Directly synced "${updatedItem.name}" to Google Sheet!`
-        };
-      } catch (err) {
-        console.warn('Google Sheet update error:', err);
-        return {
-          success: false,
-          message: (err as Error).message || 'Failed to update row in Google Sheets.'
-        };
-      }
-    }
+    const res = await this.callProxyAction('update_product', payload, {
+      overrideUrl: endpointUrl,
+      queueOnFailure: true,
+      label: `Update "${updatedItem.name}"`
+    });
+    return {
+      success: res.success,
+      message: res.message,
+      errorCode: res.errorCode,
+      queued: res.queued
+    };
   }
 
-  /**
-   * Automatically synchronize photo actions (add, update, delete) to the "Photos" tab in Google Sheets
-   */
+  public static async bulkUpdateInGoogleSheet(
+    endpointUrl: string,
+    items: SparePartItem[]
+  ): Promise<{ success: boolean; message: string; updatedCount?: number; errorCode?: string; queued?: boolean }> {
+    if (!items.length) {
+      return { success: true, message: 'No items to update.', updatedCount: 0 };
+    }
+    const products = items.map(item => {
+      const yuanVal = typeof item.yuan === 'number' && !isNaN(item.yuan) ? item.yuan : 0;
+      const shipLabel = formatShippingForSheet(item.shippingMethod);
+      const originLabel = normalizeOriginForClient(item.origin);
+      const preservedDate = item.purchaseDate || new Date().toISOString().split('T')[0];
+      return {
+        id: item.id,
+        sku: item.id,
+        productId: item.id,
+        name: item.name,
+        productName: item.name,
+        cat: item.cat,
+        category: item.cat,
+        d: item.d,
+        yuan: yuanVal,
+        usd: item.usd,
+        salesPrice: item.salesPrice,
+        company: item.companyName || '',
+        companyName: item.companyName || '',
+        shipping: shipLabel,
+        shippingMethod: shipLabel,
+        origin: originLabel,
+        date: preservedDate,
+      };
+    });
+
+    const res = await this.callProxyAction<{ updatedCount?: number }>(
+      'bulk_update_products',
+      { products },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `Bulk update ${items.length} products`,
+      }
+    );
+    return {
+      success: res.success,
+      message: res.message,
+      updatedCount: res.data?.updatedCount,
+      errorCode: res.errorCode,
+      queued: res.queued,
+    };
+  }
+
   public static async syncPhotoToGoogleSheet(
     endpointUrl: string,
     action: 'add' | 'update' | 'delete',
     photo: Partial<PhotoItem>,
     oldName?: string
-  ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
-    }
-
-    const actionKey = action === 'delete' ? 'delete_photo' : (action === 'update' ? 'update_photo' : 'add_photo');
-
-    try {
-      const postPromise = fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: actionKey,
-          oldName: oldName || photo.name,
-          name: photo.name,
-          photoName: photo.name,
-          url: photo.url || photo.link || '',
-          description: photo.description || '',
-          brand: photo.brand || '',
-          createdAt: photo.createdAt || new Date().toISOString().split('T')[0]
-        }),
-        mode: 'no-cors'
-      }).catch(e => console.warn('POST photo sync notice:', e));
-
-      const queryParams = new URLSearchParams({
-        action: actionKey,
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const actionKey = action === 'delete' ? 'delete_photo' : action === 'update' ? 'update_photo' : 'add_photo';
+    const res = await this.callProxyAction(
+      actionKey,
+      {
         oldName: oldName || photo.name || '',
         name: photo.name || '',
         photoName: photo.name || '',
         url: photo.url || photo.link || '',
         description: photo.description || '',
         brand: photo.brand || '',
-        createdAt: photo.createdAt || '',
-        _t: String(Date.now())
-      });
-      const separator = rawUrl.includes('?') ? '&' : '?';
-      const getPromise = fetch(`${rawUrl}${separator}${queryParams.toString()}`, {
-        method: 'GET',
-        mode: 'no-cors'
-      }).catch(e => console.warn('GET photo sync notice:', e));
-
-      await Promise.allSettled([postPromise, getPromise]);
-
-      return {
-        success: true,
-        message: `Synced photo "${photo.name}" to Google Sheet "Photos" tab!`
-      };
-    } catch (err) {
-      console.warn('Google Sheet photo sync error:', err);
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to sync photo to Google Sheets.'
-      };
-    }
+        createdAt: photo.createdAt || new Date().toISOString().split('T')[0]
+      },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `${action} photo "${photo.name || 'item'}"`
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
   }
 
-  /**
-   * Automatically synchronize compatible LCD actions (add, update, delete) to "Compatible LCDs" tab in Google Sheets
-   */
   public static async syncCompatToGoogleSheet(
     endpointUrl: string,
     action: 'add' | 'update' | 'delete',
     compat: Partial<CompatItem>,
     oldLcd?: string
-  ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
-    }
-
-    const actionKey = action === 'delete' ? 'delete_compat' : (action === 'update' ? 'update_compat' : 'add_compat');
-
-    try {
-      const postPromise = fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: actionKey,
-          oldLcd: oldLcd || compat.lcd,
-          lcd: compat.lcd,
-          mainModel: compat.lcd,
-          fits: compat.fits || '',
-          note: compat.note || ''
-        }),
-        mode: 'no-cors'
-      }).catch(e => console.warn('POST compat sync notice:', e));
-
-      const queryParams = new URLSearchParams({
-        action: actionKey,
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const actionKey = action === 'delete' ? 'delete_compat' : action === 'update' ? 'update_compat' : 'add_compat';
+    const res = await this.callProxyAction(
+      actionKey,
+      {
         oldLcd: oldLcd || compat.lcd || '',
         lcd: compat.lcd || '',
         mainModel: compat.lcd || '',
         fits: compat.fits || '',
-        note: compat.note || '',
-        _t: String(Date.now())
-      });
-      const separator = rawUrl.includes('?') ? '&' : '?';
-      const getPromise = fetch(`${rawUrl}${separator}${queryParams.toString()}`, {
-        method: 'GET',
-        mode: 'no-cors'
-      }).catch(e => console.warn('GET compat sync notice:', e));
-
-      await Promise.allSettled([postPromise, getPromise]);
-
-      return {
-        success: true,
-        message: `Synced compatibility "${compat.lcd}" to Google Sheet "Compatible LCDs" tab!`
-      };
-    } catch (err) {
-      console.warn('Google Sheet compat sync error:', err);
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to sync compatibility to Google Sheets.'
-      };
-    }
+        note: compat.note || ''
+      },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `${action} compat "${compat.lcd || 'LCD'}"`
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
   }
 
-  /**
-   * Automatically sync a registered company to Google Sheets
-   * Saves to the dedicated tab "REGISTERED COMPANIES" in the user's spreadsheet.
-   */
   public static async syncCompanyToGoogleSheet(
     endpointUrl: string,
     company: RegisteredCompany,
-    action: 'add' | 'update' | 'delete' = 'add'
-  ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
-    }
+    action: 'add' | 'update' | 'delete' | 'archive' = 'add',
+    oldName?: string
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const actionKey =
+      action === 'add' ? 'add_company' : action === 'update' ? 'update_company' : 'archive_company';
 
-    const sheetName = 'REGISTERED COMPANIES';
-    const actionKey = action === 'add' ? 'add_company' : action === 'update' ? 'update_company' : 'delete_company';
-
-    const cleanPhone = company.phoneNo && (company.phoneNo.startsWith('+') || company.phoneNo.startsWith('='))
-      ? "'" + company.phoneNo
-      : (company.phoneNo || '');
-    const rawWa = company.whatsappNo || company.phoneNo || '';
-    const cleanWa = rawWa && (rawWa.startsWith('+') || rawWa.startsWith('='))
-      ? "'" + rawWa
-      : rawWa;
-
-    try {
-      const queryParams = new URLSearchParams({
-        action: actionKey,
-        sheetName: sheetName,
+    const res = await this.callProxyAction(
+      actionKey,
+      {
         id: company.id,
+        oldName: oldName || company.name,
         name: company.name,
         companyName: company.name,
-        phone: cleanPhone,
-        whatsapp: cleanWa,
+        phone: company.phoneNo || '',
+        phoneNo: company.phoneNo || '',
+        whatsapp: company.whatsappNo || company.phoneNo || '',
+        whatsappNo: company.whatsappNo || company.phoneNo || '',
         location: company.location || 'Dubai / China Market',
         category: company.category || 'All LCD Screens (Multi-Brand)',
         contactPerson: company.contactPerson || '',
-        status: company.status || 'preferred',
+        status: action === 'delete' || action === 'archive' ? 'archived' : company.status || 'active',
         note: company.note || '',
-        createdAt: company.createdAt || new Date().toISOString().slice(0, 10),
-        _t: String(Date.now())
-      });
-      const separator = rawUrl.includes('?') ? '&' : '?';
-      await fetch(`${rawUrl}${separator}${queryParams.toString()}`, {
-        method: 'GET',
-        mode: 'no-cors'
-      });
-
-      return {
-        success: true,
-        message: `Successfully synced company "${company.name}" to Google Spreadsheet tab "${sheetName}"!`
-      };
-    } catch (err) {
-      console.warn('Google Sheet company sync error:', err);
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to sync company to Google Sheets.'
-      };
-    }
+        createdAt: company.createdAt || new Date().toISOString().slice(0, 10)
+      },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `${action} company "${company.name}"`
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
   }
 
-  /**
-   * Sync all registered companies to Google Sheets in bulk
-   */
   public static async syncAllCompaniesToGoogleSheet(
     endpointUrl: string,
     companies: RegisteredCompany[]
   ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
-    }
+    const rows = companies.map(c => [
+      c.name,
+      c.phoneNo || '',
+      c.whatsappNo || c.phoneNo || '',
+      c.location || 'Dubai / China Market',
+      c.category || 'All LCD Screens',
+      c.contactPerson || '',
+      c.status || 'active',
+      c.note || '',
+      c.createdAt || new Date().toISOString().slice(0, 10)
+    ]);
 
-    try {
-      const rows = companies.map(c => {
-        const cleanP = c.phoneNo && (c.phoneNo.startsWith('+') || c.phoneNo.startsWith('=')) ? "'" + c.phoneNo : (c.phoneNo || '');
-        const rawW = c.whatsappNo || c.phoneNo || '';
-        const cleanW = rawW && (rawW.startsWith('+') || rawW.startsWith('=')) ? "'" + rawW : rawW;
-        return [
-          c.name,
-          cleanP,
-          cleanW,
-          c.location || 'Dubai / China Market',
-          c.category || 'All LCD Screens',
-          c.contactPerson || '',
-          c.status || 'preferred',
-          c.note || '',
-          c.createdAt || new Date().toISOString().slice(0, 10)
-        ];
-      });
-
-      await fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'sync_all_companies',
-          sheetName: 'REGISTERED COMPANIES',
-          companies: companies,
-          rows: rows
-        }),
-        mode: 'no-cors'
-      });
-
-      return {
-        success: true,
-        message: `Successfully synced ${companies.length} companies to Google Spreadsheet tab "REGISTERED COMPANIES"!`
-      };
-    } catch (err) {
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to sync companies to Google Sheets.'
-      };
-    }
+    const res = await this.callProxyAction(
+      'sync_all_companies',
+      {
+        companies,
+        rows
+      },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `Sync ${companies.length} companies`
+      }
+    );
+    return { success: res.success, message: res.message };
   }
 
-  /**
-   * Explicitly auto-creates or refreshes the "REGISTERED COMPANIES" spreadsheet tab in the user's Google Sheet
-   */
   public static async createOrSyncRegisteredCompaniesTab(
     endpointUrl: string,
     companies: RegisteredCompany[]
   ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'Please enter a Google Sheets or Web App URL to create the REGISTERED COMPANIES tab.' };
-    }
-
-    try {
-      const rows = companies.map(c => [
-        c.name,
-        c.phoneNo,
-        c.whatsappNo || '',
-        c.location,
-        c.category || 'All LCD Screens',
-        c.contactPerson || '',
-        c.status || 'active',
-        c.note || '',
-        c.createdAt || new Date().toISOString().slice(0, 10)
-      ]);
-
-      // 1. POST with action 'create_registered_companies_tab' & 'sync_all_companies'
-      await fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'create_registered_companies_tab',
-          sheetName: 'REGISTERED COMPANIES',
-          companies: companies,
-          rows: rows
-        }),
-        mode: 'no-cors'
-      });
-
-      // 2. Dual GET fallback
-      const queryParams = new URLSearchParams({
-        action: 'create_registered_companies_tab',
-        sheetName: 'REGISTERED COMPANIES',
-        _t: String(Date.now())
-      });
-      const separator = rawUrl.includes('?') ? '&' : '?';
-      fetch(`${rawUrl}${separator}${queryParams.toString()}`, { method: 'GET', mode: 'no-cors' })
-        .catch(() => {});
-
-      return {
-        success: true,
-        message: `Success! Created and updated the 'REGISTERED COMPANIES' tab in your NAJI HASSAN Google Sheet!`
-      };
-    } catch (err) {
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to create tab in Google Sheets.'
-      };
-    }
+    return this.syncAllCompaniesToGoogleSheet(endpointUrl, companies);
   }
 
-  /**
-   * Download ready-to-import CSV file for REGISTERED COMPANIES tab
-   * Allows 1-click manual import directly into Google Sheets (File > Import > Insert new sheet)
-   */
   public static downloadRegisteredCompaniesCsv(companies: RegisteredCompany[]) {
     const headers = ["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"];
     const escapeCsv = (val: any) => {
@@ -1663,7 +1966,6 @@ ${worksheetsXml}
       csvContent += row.map(escapeCsv).join(',') + '\n';
     });
 
-    // If no companies registered yet, provide a sample row so the user gets a complete sheet structure
     if (companies.length === 0) {
       csvContent += [
         "Example Supplier",
@@ -1689,11 +1991,6 @@ ${worksheetsXml}
     URL.revokeObjectURL(url);
   }
 
-  /**
-   * Export an authentic Multi-Tab Workbook (.xls / SpreadsheetML XML) for Registered Companies.
-   * Tab 1: "REGISTERED COMPANIES" (Master company registry with phone, whatsapp, location, category, note)
-   * Tab 2..N: Dedicated tabs for each company listing the exact parts/LCDs they supply!
-   */
   public static exportCompaniesSpreadsheet(companies: RegisteredCompany[], parts: SparePartItem[]) {
     const xmlEscape = (str: any) =>
       String(str ?? '')
@@ -1719,7 +2016,6 @@ ${worksheetsXml}
       return unique;
     };
 
-    // Calculate parts supplied by each company
     const partsByCompany: Record<string, SparePartItem[]> = {};
     companies.forEach(c => {
       const cNorm = c.name.trim().toLowerCase();
@@ -1760,7 +2056,6 @@ ${worksheetsXml}
     </Table>
   </Worksheet>`;
 
-    // Add individual company tabs for vendors that have assigned spare parts
     companies.forEach(c => {
       const supplied = partsByCompany[c.id] || [];
       if (supplied.length > 0) {
@@ -1830,9 +2125,7 @@ ${worksheetsXml}
   }
 
   /**
-   * Backup all current local parts, photos, and compatible LCDs to Google Sheets in one batch.
-   * Mode 'all_in_one': Consolidates ALL products from all categories into 1 single sheet named "ALL PRODUCT"
-   * Mode 'multi_tab': Splits products into individual category tabs (SAMSUNG / LCD, REDMI / LCD, etc.)
+   * Non-destructive merge backup of catalog, photos, compat, and companies to Google Sheets via proxy.
    */
   public static async backupAllToGoogleSheet(
     endpointUrl: string,
@@ -1841,358 +2134,570 @@ ${worksheetsXml}
     compat: CompatItem[] = [],
     mode: 'all_in_one' | 'multi_tab' = 'all_in_one',
     companies: RegisteredCompany[] = []
-  ): Promise<{ success: boolean; message: string }> {
-    if (!endpointUrl.trim()) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const cleanUrl = (endpointUrl || '').trim();
+    if (cleanUrl && !this.isWebAppUrl(cleanUrl)) {
+      return {
+        success: false,
+        message: 'Invalid Google Apps Script Web App URL. It must be an HTTPS URL ending with /exec.'
+      };
     }
 
-    try {
-      // Group items by category for clean multi-tab writing (Strict 11 Columns)
-      const byCategory: { [cat: string]: any[] } = {};
-      for (const p of items) {
-        const catName = (p.cat || 'General Spare Parts').trim();
-        if (!byCategory[catName]) byCategory[catName] = [];
-        const pDate = p.purchaseDate || (p as any).createdAt || new Date().toISOString().split('T')[0];
-        byCategory[catName].push([
+    const byCategory: { [cat: string]: any[] } = {};
+    for (const p of items) {
+      const catName = (p.cat || 'General Spare Parts').trim();
+      if (!byCategory[catName]) byCategory[catName] = [];
+      const pDate = p.purchaseDate || (p as any).createdAt || new Date().toISOString().split('T')[0];
+      byCategory[catName].push([
+        p.id || '',
+        p.name,
+        p.cat,
+        p.d,
+        p.yuan ?? 0,
+        p.usd,
+        p.salesPrice,
+        p.companyName || '',
+        formatShippingForSheet(p.shippingMethod),
+        normalizeOriginForClient(p.origin),
+        pDate
+      ]);
+    }
+
+    const payloadRows = items.map(p => {
+      const pDate = p.purchaseDate || (p as any).createdAt || new Date().toISOString().split('T')[0];
+      return {
+        sheetName: mode === 'all_in_one' ? 'ALL PRODUCT' : (p.cat || 'General Spare Parts'),
+        category: p.cat || 'General Spare Parts',
+        row: [
           p.id || '',
           p.name,
           p.cat,
           p.d,
-          p.yuan ?? Number(((p.d / 3.67) * 7.23).toFixed(1)),
+          p.yuan ?? 0,
           p.usd,
           p.salesPrice,
           p.companyName || '',
-          p.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-          p.origin || (p.cat && p.cat.includes('LCD') ? 'China' : 'Dubai'),
+          formatShippingForSheet(p.shippingMethod),
+          normalizeOriginForClient(p.origin),
           pDate
-        ]);
+        ]
+      };
+    });
+
+    const payloadPhotos = photos.map(ph => ({
+      name: ph.name,
+      url: ph.url || ph.link || '',
+      description: ph.description || '',
+      brand: ph.brand || '',
+      createdAt: ph.createdAt || ''
+    }));
+
+    const payloadCompat = compat.map(c => ({
+      lcd: c.lcd,
+      fits: c.fits,
+      note: c.note || ''
+    }));
+
+    const payloadCompanies = companies.map(c => ({
+      id: c.id,
+      name: c.name,
+      phone: c.phoneNo,
+      phoneNo: c.phoneNo,
+      whatsapp: c.whatsappNo || '',
+      whatsappNo: c.whatsappNo || '',
+      location: c.location,
+      category: c.category || 'All LCD Screens',
+      contactPerson: c.contactPerson || '',
+      status: c.status || 'active',
+      note: c.note || '',
+      createdAt: c.createdAt || ''
+    }));
+
+    const res = await this.callProxyAction(
+      'batch_backup_all',
+      {
+        backup_mode: mode,
+        mode,
+        is_all_in_one: mode === 'all_in_one',
+        sheetName: mode === 'all_in_one' ? 'ALL PRODUCT' : 'General Spare Parts',
+        categories: Object.keys(byCategory),
+        byCategory,
+        items: payloadRows,
+        parts: payloadRows,
+        photos: payloadPhotos,
+        compat: payloadCompat,
+        companies: payloadCompanies
+      },
+      {
+        overrideUrl: cleanUrl || undefined,
+        queueOnFailure: true,
+        label: `Backup ${items.length} products`
       }
+    );
 
-      const payloadRows = items.map(p => {
-        const pDate = p.purchaseDate || (p as any).createdAt || new Date().toISOString().split('T')[0];
-        return {
-          sheetName: mode === 'all_in_one' ? 'ALL PRODUCT' : (p.cat || 'General Spare Parts'),
-          category: p.cat || 'General Spare Parts',
-          row: [
-            p.id || '',
-            p.name,
-            p.cat,
-            p.d,
-            p.yuan ?? Number(((p.d / 3.67) * 7.23).toFixed(1)),
-            p.usd,
-            p.salesPrice,
-            p.companyName || '',
-            p.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-            p.origin || (p.cat && p.cat.includes('LCD') ? 'China' : 'Dubai'),
-            pDate
-          ]
-        };
-      });
-
-      const payloadPhotos = photos.map(ph => ({
-        name: ph.name,
-        url: ph.url || ph.link || '',
-        description: ph.description || '',
-        brand: ph.brand || '',
-        createdAt: ph.createdAt || ''
-      }));
-
-      const payloadCompat = compat.map(c => ({
-        lcd: c.lcd,
-        fits: c.fits,
-        note: c.note || ''
-      }));
-
-      const payloadCompanies = companies.map(c => ({
-        id: c.id,
-        name: c.name,
-        phone: c.phoneNo,
-        phoneNo: c.phoneNo,
-        whatsapp: c.whatsappNo || '',
-        whatsappNo: c.whatsappNo || '',
-        location: c.location,
-        category: c.category || 'All LCD Screens',
-        contactPerson: c.contactPerson || '',
-        status: c.status || 'active',
-        note: c.note || '',
-        createdAt: c.createdAt || ''
-      }));
-
-      await fetch(endpointUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'batch_backup_all',
-          backup_mode: mode,
-          mode: mode,
-          is_all_in_one: mode === 'all_in_one',
-          sheetName: mode === 'all_in_one' ? 'ALL PRODUCT' : 'General Spare Parts',
-          categories: Object.keys(byCategory),
-          byCategory: byCategory,
-          items: payloadRows,
-          parts: payloadRows,
-          photos: payloadPhotos,
-          compat: payloadCompat,
-          companies: payloadCompanies
-        }),
-        mode: 'no-cors'
-      });
-
-      const modeTitle = mode === 'all_in_one'
-        ? "1 single master sheet ('ALL PRODUCT')"
-        : "individual category sheets";
-
-      return {
-        success: true,
-        message: `Successfully sent backup request for ${items.length} products to ${modeTitle}, with ${photos.length} photos, ${compat.length} compatible LCD sets, and ${companies.length} registered companies!`
-      };
-    } catch (err) {
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to backup database to Google Sheets.'
-      };
-    }
+    return {
+      success: res.success,
+      message: res.message,
+      queued: res.queued
+    };
   }
 
   /**
-   * Complete Suite Backup: Backs up all 5 collections (Spare Parts, Register Companies, Price Tracker, Photos, Compat LCDs)
-   * to Google Sheets in one single call.
+   * Complete Suite Backup (Non-destructive merge of all 5 collections into Google Sheets via proxy).
    */
   public static async backupCompleteSuite(
     endpointUrl: string,
     payload: CompleteSuiteBackupPayload
-  ): Promise<{ success: boolean; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'No Google Sheets API / Web App URL configured.' };
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const cleanUrl = (endpointUrl || '').trim();
+    if (cleanUrl && !this.isWebAppUrl(cleanUrl)) {
+      return {
+        success: false,
+        message: 'Invalid Google Apps Script Web App URL. It must be an HTTPS URL ending with /exec.'
+      };
     }
 
-    try {
-      const parts = payload.parts || [];
-      const companies = payload.companies || [];
-      const priceChanges = payload.priceChanges || [];
-      const photos = payload.photos || [];
-      const compat = payload.compat || [];
+    const parts = payload.parts || [];
+    const companies = payload.companies || [];
+    const priceChanges = payload.priceChanges || [];
+    const photos = payload.photos || [];
+    const compat = payload.compat || [];
 
-      // 1. Catalog Parts Rows (11 columns with ID in Col A)
-      const partRows = parts.map((p, idx) => [
-        p.id || `DX-${String(idx + 1).padStart(6, '0')}`,
-        p.name,
-        p.cat,
-        p.d,
-        p.yuan ?? Number(((p.d / 3.67) * 7.23).toFixed(2)),
-        p.usd,
-        p.salesPrice,
-        p.companyName || 'NAJI HASSAN',
-        p.shippingMethod === 'sea' ? 'By Sea' : 'By Air',
-        p.origin || (p.cat && p.cat.includes('LCD') ? 'China' : 'Dubai'),
-        p.purchaseDate || new Date().toISOString().split('T')[0]
-      ]);
+    const partRows = parts.map((p, idx) => [
+      p.id || `DX-${String(idx + 1).padStart(6, '0')}`,
+      p.name,
+      p.cat,
+      p.d,
+      p.yuan ?? 0,
+      p.usd,
+      p.salesPrice,
+      p.companyName || '',
+      formatShippingForSheet(p.shippingMethod),
+      normalizeOriginForClient(p.origin),
+      p.purchaseDate || new Date().toISOString().split('T')[0]
+    ]);
 
-      // 2. Register Companies Rows (9 columns)
-      const companyRows = companies.map(c => [
-        c.name,
-        c.phoneNo || '',
-        c.whatsappNo || '',
-        c.location || '',
-        c.category || 'All LCD Screens',
-        c.contactPerson || '',
-        c.status || 'active',
-        c.note || '',
-        c.createdAt || new Date().toISOString().split('T')[0]
-      ]);
+    const companyRows = companies.map(c => [
+      c.name,
+      c.phoneNo || '',
+      c.whatsappNo || '',
+      c.location || '',
+      c.category || 'All LCD Screens',
+      c.contactPerson || '',
+      c.status || 'active',
+      c.note || '',
+      c.createdAt || new Date().toISOString().split('T')[0]
+    ]);
 
-      // 3. Price Tracker Rows (9 columns)
-      const trackerRows = priceChanges.map(pc => [
+    const trackerRows = priceChanges.map(pc => {
+      const baseLabel = pc.type === 'increase' ? 'Price Increase' : pc.type === 'decrease' ? 'Price Decrease' : 'New Product';
+      const fieldTag =
+        pc.priceField === 'yuan'
+          ? 'Yuan ¥'
+          : pc.priceField === 'usd'
+          ? 'USD+'
+          : pc.priceField === 'salesPrice'
+          ? 'Sales $'
+          : '';
+      const movementLabel = fieldTag ? `${baseLabel} [${fieldTag}]` : baseLabel;
+      const oldCell = pc.oldValue !== undefined ? pc.oldValue : pc.oldD;
+      const newCell = pc.newValue !== undefined ? pc.newValue : pc.newD;
+      const deltaCell = pc.deltaValue !== undefined ? pc.deltaValue : pc.deltaD;
+      return [
         pc.date || new Date().toISOString().split('T')[0],
         pc.name,
         pc.cat,
-        pc.type === 'increase' ? 'Price Increase' : (pc.type === 'decrease' ? 'Price Decrease' : 'New Product'),
-        pc.oldD,
-        pc.newD,
-        pc.deltaD,
+        movementLabel,
+        oldCell,
+        newCell,
+        deltaCell,
         pc.percentage,
         pc.note || ''
-      ]);
+      ];
+    });
 
-      // 4. Photos Rows (5 columns)
-      const photoRows = photos.map(ph => [
-        ph.name,
-        ph.url || ph.link || '',
-        ph.description || '',
-        ph.brand || (ph as any).category || '',
-        ph.createdAt || new Date().toISOString().split('T')[0]
-      ]);
+    const photoRows = photos.map(ph => [
+      ph.name,
+      ph.url || ph.link || '',
+      ph.description || '',
+      ph.brand || (ph as any).category || '',
+      ph.createdAt || new Date().toISOString().split('T')[0]
+    ]);
 
-      // 5. Compatible LCDs Rows (3 columns)
-      const compatRows = compat.map(c => [
-        c.lcd,
-        c.fits,
-        c.note || ''
-      ]);
+    const compatRows = compat.map(c => [c.lcd, c.fits, c.note || '']);
 
-      await fetch(rawUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'backup_complete',
-          partRows,
-          companyRows,
-          trackerRows,
-          photoRows,
-          compatRows,
-          counts: {
-            parts: parts.length,
-            companies: companies.length,
-            priceChanges: priceChanges.length,
-            photos: photos.length,
-            compat: compat.length
-          }
-        }),
-        mode: 'no-cors'
-      });
+    const res = await this.callProxyAction(
+      'backup_complete',
+      {
+        partRows,
+        companyRows,
+        trackerRows,
+        photoRows,
+        compatRows,
+        counts: {
+          parts: parts.length,
+          companies: companies.length,
+          priceChanges: priceChanges.length,
+          photos: photos.length,
+          compat: compat.length
+        }
+      },
+      {
+        overrideUrl: cleanUrl || undefined,
+        queueOnFailure: true,
+        label: `Merge suite (${parts.length} parts)`
+      }
+    );
 
-      return {
-        success: true,
-        message: `Successfully backed up Complete Suite to Google Sheets! (${parts.length} parts, ${companies.length} companies, ${priceChanges.length} price changes, ${photos.length} photos, ${compat.length} compatible LCD sets).`
-      };
-    } catch (err) {
-      return {
-        success: false,
-        message: (err as Error).message || 'Failed to backup Complete Suite to Google Sheets.'
-      };
-    }
+    return {
+      success: res.success,
+      message: res.message,
+      queued: res.queued
+    };
   }
 
-  /**
-   * Complete Suite Restore: Reads ALL 5 tabs from Google Sheets and reconstructs
-   * the local database state.
-   */
-  public static async restoreCompleteSuite(
-    endpointUrl: string
-  ): Promise<CompleteSuiteRestoreResult> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      throw new Error('No Google Sheets API / Web App URL configured.');
-    }
+  private static normalizePartFromSheet(p: any, idx: number, archivedFlag = false): SparePartItem {
+    const rawId = String(p.id || p.sku || '').trim();
+    const name = String(p.name || p.productName || '').trim();
+    const cat = String(p.cat || p.category || 'General Spare Parts').trim();
+    const d = Number(p.d ?? p.priceD ?? 0) || 0;
+    const yuan = Number(p.yuan ?? 0) || 0;
+    const usd = Number(p.usd ?? (d > 0 ? Number((d / 3.67).toFixed(2)) : 0)) || 0;
+    const salesPrice = Number(p.salesPrice ?? usd) || 0;
+    const companyName = p.companyName || p.company ? String(p.companyName || p.company).trim() : undefined;
+    const shippingMethod = normalizeShippingForClient(p.shippingMethod !== undefined ? p.shippingMethod : p.shipping);
+    const origin = normalizeOriginForClient(p.origin);
+    const fallbackId = generateSmartPartId(name, companyName, shippingMethod, origin);
+    const purchaseDate = String(p.purchaseDate || p.date || p.dateAdded || new Date().toISOString().split('T')[0]).trim();
 
-    const separator = rawUrl.includes('?') ? '&' : '?';
-    const fetchUrl = `${rawUrl}${separator}action=read_complete_suite&_t=${Date.now()}`;
+    return {
+      id: rawId || `${fallbackId}-${idx + 1}`,
+      name,
+      cat,
+      d,
+      usd,
+      yuan,
+      salesPrice,
+      salesPriceD: Number((salesPrice * 3.67).toFixed(1)),
+      expense: 0,
+      companyName,
+      shippingMethod,
+      origin,
+      purchaseDate,
+      ...(archivedFlag || p.archived ? { archived: true, archivedAt: p.archivedAt ? String(p.archivedAt) : undefined } : {})
+    };
+  }
 
-    const res = await fetch(fetchUrl, {
-      method: 'GET',
-      headers: { 'Accept': 'application/json' }
-    });
+  private static normalizeCompleteSuitePayload(data: any): CompleteSuiteRestoreResult {
+    const safeData = data && typeof data === 'object' ? data : {};
+    const rawParts: any[] = Array.isArray(safeData.parts) ? safeData.parts : [];
+    const rawArchivedParts: any[] = Array.isArray(safeData.archivedParts) ? safeData.archivedParts : [];
+    const rawCompanies: any[] = Array.isArray(safeData.companies) ? safeData.companies : [];
+    const rawPriceChanges: any[] = Array.isArray(safeData.priceChanges) ? safeData.priceChanges : [];
+    const rawPhotos: any[] = Array.isArray(safeData.photos) ? safeData.photos : [];
+    const rawCompat: any[] = Array.isArray(safeData.compat) ? safeData.compat : [];
+    const rawQuizHistory: any[] = Array.isArray(safeData.quizHistory) ? safeData.quizHistory : [];
+    const rawSyncLogs: any[] = Array.isArray(safeData.syncLogs) ? safeData.syncLogs : [];
 
-    if (!res.ok) {
-      throw new Error(`Failed to restore from Google Sheets (HTTP ${res.status}).`);
-    }
-
-    const data = await res.json();
-    if (!data || !data.success) {
-      throw new Error(data?.message || 'Google Sheets script did not return success.');
-    }
-
-    const rawParts: any[] = data.parts || [];
-    const rawCompanies: any[] = data.companies || [];
-    const rawPriceChanges: any[] = data.priceChanges || [];
-    const rawPhotos: any[] = data.photos || [];
-    const rawCompat: any[] = data.compat || [];
-
-    // Parse parts into typed SparePartItem[] and dedupe by (Name + Company + Cargo/Shipping)
-    const mappedParts: SparePartItem[] = rawParts.map((p, idx) => {
-      const rawId = String(p.id || p.sku || '').trim();
-      const name = String(p.name || '').trim();
-      const cat = String(p.cat || p.category || 'General Spare Parts').trim();
-      const d = Number(p.d ?? p.priceD ?? 0);
-      const usd = Number(p.usd ?? Number((d / 3.67).toFixed(2)));
-      const yuan = Number(p.yuan ?? Number(((d / 3.67) * 7.23).toFixed(1)));
-      const salesPrice = Number(p.salesPrice ?? usd);
-      const companyName = p.companyName || p.company || undefined;
-      const shippingMethod = p.shippingMethod === 'sea' || p.shipping === 'By Sea' ? 'sea' : 'air';
-      const origin = p.origin || (cat.includes('LCD') ? 'China' : 'Dubai');
-      const fallbackId = generateSmartPartId(name, companyName, shippingMethod, origin);
-
-      return {
-        id: rawId || `${fallbackId}-${idx + 1}`,
-        name,
-        cat,
-        d,
-        usd,
-        yuan,
-        salesPrice,
-        salesPriceD: Number((salesPrice * 3.67).toFixed(1)),
-        expense: 0,
-        companyName,
-        shippingMethod,
-        origin
-      };
-    });
+    const mappedParts: SparePartItem[] = rawParts
+      .filter(p => p && typeof p === 'object')
+      .map((p, idx) => this.normalizePartFromSheet(p, idx, false))
+      .filter(p => Boolean(p.name));
     const parts: SparePartItem[] = dedupeSpareParts(mappedParts);
 
-    // Parse companies into typed RegisteredCompany[]
-    const companies: RegisteredCompany[] = rawCompanies.map((c, idx) => ({
-      id: c.id || `comp-${idx}-${Date.now()}`,
-      name: String(c.name || c.companyName || '').trim(),
-      phoneNo: String(c.phoneNo || c.phone || '').trim(),
-      whatsappNo: String(c.whatsappNo || c.whatsapp || '').trim(),
-      location: String(c.location || '').trim(),
-      category: String(c.category || 'All LCD Screens').trim(),
-      contactPerson: String(c.contactPerson || '').trim(),
-      status: (c.status === 'preferred' || c.status === 'verified' ? c.status : 'active') as 'active' | 'preferred' | 'verified',
-      note: String(c.note || '').trim(),
-      createdAt: String(c.createdAt || c.date || new Date().toISOString().split('T')[0]).trim()
+    const archivedParts: SparePartItem[] = rawArchivedParts
+      .filter(p => p && typeof p === 'object')
+      .map((p, idx) => this.normalizePartFromSheet(p, idx, true))
+      .filter(p => Boolean(p.name));
+
+    const companies: RegisteredCompany[] = rawCompanies
+      .filter(c => c && String(c.name || c.companyName || '').trim())
+      .map((c, idx) => {
+        const rawStatus = String(c.status || 'active').trim().toLowerCase();
+        const status: RegisteredCompany['status'] =
+          rawStatus === 'preferred' || rawStatus === 'verified' || rawStatus === 'archived'
+            ? rawStatus
+            : 'active';
+        return {
+          id: c.id || `comp-${idx}-${Date.now()}`,
+          name: String(c.name || c.companyName || '').trim(),
+          phoneNo: String(c.phoneNo || c.phone || '').trim(),
+          whatsappNo: String(c.whatsappNo || c.whatsapp || '').trim(),
+          location: String(c.location || '').trim(),
+          category: String(c.category || 'All LCD Screens').trim(),
+          contactPerson: String(c.contactPerson || '').trim(),
+          status,
+          note: String(c.note || '').trim(),
+          createdAt: String(c.createdAt || c.date || new Date().toISOString().split('T')[0]).trim()
+        };
+      });
+
+    const priceChanges: PriceChangeRecord[] = rawPriceChanges
+      .filter(pc => pc && String(pc.name || '').trim())
+      .map((pc, idx) => {
+        const priceField: PriceChangeRecord['priceField'] =
+          pc.priceField === 'yuan' || pc.priceField === 'usd' || pc.priceField === 'salesPrice' || pc.priceField === 'd'
+            ? pc.priceField
+            : undefined;
+        const currency: PriceChangeRecord['currency'] =
+          pc.currency === 'CNY' || pc.currency === 'USD' || pc.currency === 'AED'
+            ? pc.currency
+            : priceField === 'yuan'
+            ? 'CNY'
+            : priceField === 'usd' || priceField === 'salesPrice'
+            ? 'USD'
+            : 'AED';
+        return {
+          id: pc.id || `pc-restored-${idx}-${Date.now()}`,
+          name: String(pc.name || '').trim(),
+          cat: String(pc.cat || '').trim(),
+          oldD: Number(pc.oldD ?? 0),
+          newD: Number(pc.newD ?? 0),
+          oldUsd: Number(pc.oldUsd ?? 0),
+          newUsd: Number(pc.newUsd ?? 0),
+          type: (pc.type === 'increase' || pc.type === 'decrease' ? pc.type : 'new') as 'new' | 'increase' | 'decrease',
+          deltaD: Number(pc.deltaD ?? 0),
+          percentage: Number(pc.percentage ?? 0),
+          date: String(pc.date || new Date().toISOString().split('T')[0]),
+          note: String(pc.note || ''),
+          ...(priceField ? { priceField } : {}),
+          currency,
+          ...(pc.oldValue !== undefined ? { oldValue: Number(pc.oldValue) } : {}),
+          ...(pc.newValue !== undefined ? { newValue: Number(pc.newValue) } : {}),
+          ...(pc.deltaValue !== undefined ? { deltaValue: Number(pc.deltaValue) } : {})
+        };
+      });
+
+    const photos: PhotoItem[] = rawPhotos
+      .filter(ph => ph && String(ph.name || '').trim())
+      .map((ph, idx) => ({
+        id: `photo-restored-${idx}-${Date.now()}`,
+        name: String(ph.name || '').trim(),
+        url: String(ph.url || ph.link || '').trim(),
+        link: String(ph.url || ph.link || '').trim(),
+        description: String(ph.description || '').trim(),
+        brand: String(ph.brand || ph.category || '').trim(),
+        createdAt: String(ph.createdAt || new Date().toISOString().split('T')[0]).trim()
+      }));
+
+    const compat: CompatItem[] = rawCompat
+      .filter(c => c && String(c.lcd || '').trim())
+      .map((c, idx) => ({
+        id: `compat-restored-${idx}-${Date.now()}`,
+        lcd: String(c.lcd || '').trim(),
+        fits: String(c.fits || '').trim(),
+        note: String(c.note || '').trim()
+      }));
+
+    const quizHistory: QuizHistoryRecord[] = rawQuizHistory
+      .filter(q => q && (q.id || q.timestamp))
+      .map((q, idx) => ({
+        id: String(q.id || `qh-${idx}`),
+        timestamp: String(q.timestamp || ''),
+        mode: String(q.mode || 'dirham'),
+        categories: String(q.categories || 'ALL'),
+        questionCount: Number(q.questionCount ?? q.total ?? 0),
+        score: Number(q.score ?? 0),
+        total: Number(q.total ?? 0),
+        accuracy: Number(q.accuracy ?? 0),
+        maxStreak: Number(q.maxStreak ?? 0),
+        durationSec: Number(q.durationSec ?? 0),
+        summary: q.summary ? String(q.summary) : ''
+      }));
+
+    const quizProgress: QuizProgressRecord | null = data?.quizProgress
+      ? {
+          id: String(data.quizProgress.id || ''),
+          timestamp: String(data.quizProgress.timestamp || ''),
+          mode: String(data.quizProgress.mode || 'dirham'),
+          categories: String(data.quizProgress.categories || 'ALL'),
+          totalQuestions: Number(data.quizProgress.totalQuestions ?? 0),
+          currentIndex: Number(data.quizProgress.currentIndex ?? 0),
+          score: Number(data.quizProgress.score ?? 0),
+          streak: Number(data.quizProgress.streak ?? 0),
+          snapshotsJson: String(data.quizProgress.snapshotsJson || '[]'),
+          stateJson: String(data.quizProgress.stateJson || '{}')
+        }
+      : null;
+
+    const syncLogs: SyncLogEntry[] = rawSyncLogs.map(log => ({
+      timestamp: String(log.timestamp || ''),
+      source: String(log.source || 'apps_script'),
+      action: String(log.action || ''),
+      status: String(log.status || 'ok'),
+      summary: String(log.summary || ''),
+      conflictsCount: Number(log.conflictsCount ?? 0),
+      details: log.details ? String(log.details) : ''
     }));
 
-    // Parse price changes into typed PriceChangeRecord[]
-    const priceChanges: PriceChangeRecord[] = rawPriceChanges.map((pc, idx) => ({
-      id: pc.id || `pc-restored-${idx}-${Date.now()}`,
-      name: String(pc.name || '').trim(),
-      cat: String(pc.cat || '').trim(),
-      oldD: Number(pc.oldD ?? 0),
-      newD: Number(pc.newD ?? 0),
-      oldUsd: Number(pc.oldUsd ?? 0),
-      newUsd: Number(pc.newUsd ?? 0),
-      type: (pc.type === 'increase' || pc.type === 'decrease' ? pc.type : 'new') as 'new' | 'increase' | 'decrease',
-      deltaD: Number(pc.deltaD ?? 0),
-      percentage: Number(pc.percentage ?? 0),
-      date: String(pc.date || new Date().toISOString().split('T')[0]),
-      note: String(pc.note || '')
-    }));
-
-    // Parse photos
-    const photos: PhotoItem[] = rawPhotos.map((ph, idx) => ({
-      id: `photo-restored-${idx}-${Date.now()}`,
-      name: String(ph.name || '').trim(),
-      url: String(ph.url || ph.link || '').trim(),
-      link: String(ph.url || ph.link || '').trim(),
-      description: String(ph.description || '').trim(),
-      brand: String(ph.brand || ph.category || '').trim(),
-      createdAt: String(ph.createdAt || new Date().toISOString().split('T')[0]).trim()
-    }));
-
-    // Parse compat
-    const compat: CompatItem[] = rawCompat.map((c, idx) => ({
-      id: `compat-restored-${idx}-${Date.now()}`,
-      lcd: String(c.lcd || '').trim(),
-      fits: String(c.fits || '').trim(),
-      note: String(c.note || '').trim()
-    }));
+    const settings: SheetSettingsMap =
+      data?.settings && typeof data.settings === 'object' ? data.settings : {};
 
     return {
       success: true,
-      message: `Successfully restored ${parts.length} spare parts, ${companies.length} companies, ${priceChanges.length} price change records, ${photos.length} photos, and ${compat.length} compatible LCD sets from Google Sheets!`,
+      message:
+        data?.message ||
+        `Restored ${parts.length} parts, ${archivedParts.length} archived, ${companies.length} companies, ${priceChanges.length} price movements, ${photos.length} photos, ${compat.length} compat sets.`,
       parts,
+      archivedParts,
       companies,
       priceChanges,
       photos,
       compat,
+      settings,
+      quizHistory,
+      quizProgress,
+      syncLogs,
+      spreadsheetId: data?.spreadsheetId ? String(data.spreadsheetId) : DEFAULT_SPREADSHEET_ID,
+      spreadsheetName: data?.spreadsheetName ? String(data.spreadsheetName) : 'NAJI HASSAN',
+      spreadsheetUrl: data?.spreadsheetUrl ? String(data.spreadsheetUrl) : undefined,
       partsCount: parts.length,
+      archivedCount: archivedParts.length,
       companiesCount: companies.length,
       priceChangesCount: priceChanges.length,
       photosCount: photos.length,
       compatCount: compat.length,
-      timestamp: data.timestamp || new Date().toISOString()
+      timestamp: String(data?.timestamp || new Date().toISOString())
+    };
+  }
+
+  /**
+   * Complete Suite Restore / Two-Way Sync: Reads ALL tabs via authenticated Express proxy.
+   */
+  public static async restoreCompleteSuite(
+    endpointUrl?: string,
+    mode: 'get_all_data' | 'sync_data' = 'get_all_data'
+  ): Promise<CompleteSuiteRestoreResult> {
+    const rawUrl = (endpointUrl || '').trim();
+    if (rawUrl && !this.isWebAppUrl(rawUrl)) {
+      throw new Error('URL must be an HTTPS Google Apps Script Web App URL ending with /exec.');
+    }
+
+    const res = await this.callProxyAction(
+      mode,
+      {},
+      {
+        overrideUrl: rawUrl || undefined,
+        queueOnFailure: false
+      }
+    );
+
+    if (!res.success) {
+      throw new Error(res.message || 'Failed to load data from Google Sheets.');
+    }
+
+    return this.normalizeCompleteSuitePayload(res.data);
+  }
+
+  /**
+   * Two-way sync: First flushes pending offline writes, then pulls authoritative Google Sheet state.
+   * Refuses to overwrite local state with Sheet data while unconfirmed pending changes remain.
+   */
+  public static async syncDataNow(endpointUrl?: string): Promise<{
+    queueResult: { processed: number; succeeded: number; failed: number; remaining: number; lastError?: string };
+    suite: CompleteSuiteRestoreResult;
+  }> {
+    const queueResult = await this.retryPendingQueue(endpointUrl);
+    if (queueResult.remaining > 0) {
+      throw new Error(
+        `${queueResult.remaining} pending local change(s) could not be confirmed by Google Sheets yet${
+          queueResult.lastError ? `: ${queueResult.lastError}` : ''
+        }. Local changes remain safely queued and will not be overwritten.`
+      );
+    }
+    const suite = await this.restoreCompleteSuite(endpointUrl, 'sync_data');
+    return { queueResult, suite };
+  }
+
+  public static async updateSettings(
+    settings: Record<string, string | number>,
+    endpointUrl?: string
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const res = await this.callProxyAction(
+      'update_settings',
+      { settings },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: 'Update Sheet Settings'
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
+  }
+
+  public static async saveQuizResult(
+    record: QuizHistoryRecord,
+    endpointUrl?: string
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const res = await this.callProxyAction(
+      'save_quiz_result',
+      record as unknown as Record<string, unknown>,
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `Save quiz (${record.score}/${record.total})`
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
+  }
+
+  public static async saveQuizProgress(
+    progress: QuizProgressRecord,
+    endpointUrl?: string
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const res = await this.callProxyAction(
+      'save_quiz_progress',
+      progress as unknown as Record<string, unknown>,
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: `Save quiz progress (${progress.currentIndex}/${progress.totalQuestions})`
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
+  }
+
+  public static async clearQuizProgress(
+    id?: string,
+    endpointUrl?: string
+  ): Promise<{ success: boolean; message: string; queued?: boolean }> {
+    const res = await this.callProxyAction(
+      'clear_quiz_progress',
+      { id: id || '' },
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: true,
+        label: 'Clear saved quiz progress'
+      }
+    );
+    return { success: res.success, message: res.message, queued: res.queued };
+  }
+
+  public static async getSyncStatus(endpointUrl?: string): Promise<{
+    success: boolean;
+    message: string;
+    counts?: Record<string, number>;
+    syncLogs?: SyncLogEntry[];
+    spreadsheetId?: string;
+    spreadsheetName?: string;
+    spreadsheetUrl?: string;
+  }> {
+    const res = await this.callProxyAction(
+      'get_sync_status',
+      {},
+      {
+        overrideUrl: endpointUrl,
+        queueOnFailure: false
+      }
+    );
+    return {
+      success: res.success,
+      message: res.message,
+      counts: res.data?.counts,
+      syncLogs: res.data?.syncLogs,
+      spreadsheetId: res.data?.spreadsheetId,
+      spreadsheetName: res.data?.spreadsheetName,
+      spreadsheetUrl: res.data?.spreadsheetUrl
     };
   }
 
@@ -2203,47 +2708,60 @@ ${worksheetsXml}
     if (!url) return false;
     const trimmed = url.trim().toLowerCase();
     return (
-      trimmed.includes('/exec') ||
-      trimmed.includes('script.google.com') ||
-      trimmed.includes('script.googleusercontent.com')
+      trimmed.startsWith('https://') &&
+      (trimmed.includes('script.google.com') || trimmed.includes('script.googleusercontent.com')) &&
+      trimmed.includes('/exec')
     );
   }
 
   /**
-   * Test direct connection to Google Apps Script Web App
+   * Test authenticated connection to Google Apps Script Web App via Express proxy
    */
-  public static async testConnection(endpointUrl: string): Promise<{ success: boolean; sheetName?: string; message: string }> {
-    const rawUrl = endpointUrl.trim();
-    if (!rawUrl) {
-      return { success: false, message: 'Please enter the Google Apps Script Web App URL (/exec).' };
-    }
-    if (!this.isWebAppUrl(rawUrl)) {
+  public static async testConnection(endpointUrl?: string): Promise<{
+    success: boolean;
+    sheetName?: string;
+    spreadsheetId?: string;
+    spreadsheetUrl?: string;
+    counts?: Record<string, number>;
+    message: string;
+    errorCode?: string;
+  }> {
+    const rawUrl = (endpointUrl || '').trim();
+    if (rawUrl && !this.isWebAppUrl(rawUrl)) {
       return {
         success: false,
-        message: 'This URL is not a Google Apps Script Web App. It must end with /exec (you entered a standard spreadsheet URL).'
+        errorCode: 'INVALID_URL',
+        message: 'URL must be a Google Apps Script Web App URL starting with https:// and ending with /exec.'
       };
     }
-    try {
-      const sep = rawUrl.includes('?') ? '&' : '?';
-      const res = await fetch(`${rawUrl}${sep}action=ping&_t=${Date.now()}`);
-      if (!res.ok) {
-        throw new Error(`Server returned HTTP ${res.status}`);
+
+    const res = await this.callProxyAction(
+      'test_connection',
+      {},
+      {
+        overrideUrl: rawUrl || undefined,
+        queueOnFailure: false
       }
-      const data = await res.json();
-      if (data && data.success) {
-        return {
-          success: true,
-          sheetName: data.spreadsheetName || 'Google Sheet',
-          message: `Connection verified! Connected to Google Sheet: "${data.spreadsheetName || 'NAJI HASSAN'}"`
-        };
-      }
-      return { success: false, message: data?.message || 'Connection failed.' };
-    } catch (err) {
+    );
+
+    if (res.success) {
       return {
-        success: false,
-        message: 'Connection error: ' + (err as Error).message + '. Make sure "Who has access" is set to "Anyone".'
+        success: true,
+        sheetName: res.data?.spreadsheetName || 'NAJI HASSAN',
+        spreadsheetId: res.data?.spreadsheetId || DEFAULT_SPREADSHEET_ID,
+        spreadsheetUrl: res.data?.spreadsheetUrl,
+        counts: res.data?.counts,
+        message:
+          res.message ||
+          `Connected to "${res.data?.spreadsheetName || 'Google Sheet'}" (${res.data?.spreadsheetId || DEFAULT_SPREADSHEET_ID})`
       };
     }
+
+    return {
+      success: false,
+      errorCode: res.errorCode,
+      message: res.message || 'Connection test failed.'
+    };
   }
 
   /**
@@ -2264,12 +2782,7 @@ ${worksheetsXml}
   }
 
   /**
-   * Copy-ready Google Apps Script for the user's Google Sheet
-   * Supports:
-   * 1. 1-Sheet All-In-One Mode: Reads/Writes all products to a single sheet named "ALL PRODUCT" (11 Columns with ID in Col A)
-   * 2. Preserves same-name products with different IDs or suppliers (never overwrites!)
-   * 3. Full 5-Suite Tabs: ALL PRODUCT, REGISTERED COMPANIES, Price Tracker, Photos, Compatible LCDs
-   * 4. Automatic ping/healthcheck support
+   * Copy-ready Google Apps Script generated from appsScriptTemplate.ts
    */
   public static getAppsScriptCode(customSpreadsheetId?: string): string {
     let boundId = '';
@@ -2281,1814 +2794,12 @@ ${worksheetsXml}
         boundId = customSpreadsheetId.trim();
       }
     }
-    if (!boundId) {
-      boundId = '1zNmNffLiaPrgWVzwLgn52pEV2HsagMVtGeQEthIpmow';
-    }
-    return `// ========================================================
-// SPARE PARTS MASTERY - LIVE ALL-IN-ONE & 5-SHEET COMPLETE SUITE ENGINE
-// 1. ALL PRODUCT Tab (11 Columns: ID in Col A, Product Name, Category, Price D, Yuan ¥, USD+, Sales $, Company, Shipment, Origin, Date Added)
-// 2. REGISTERED COMPANIES Tab (9 Columns: Suppliers Directory)
-// 3. Price Tracker Tab (9 Columns: Price Movements & Deltas)
-// 4. Photos Tab (5 Columns: Image Hub)
-// 5. Compatible LCDs Tab (3 Columns: LCD Interchangeability)
-// ========================================================
-// SETUP INSTRUCTIONS:
-// 1. In your Google Sheet, click "Extensions" > "Apps Script".
-// 2. Delete ALL existing code, paste this entire script, and click "Save" (Disk icon).
-// 3. Click "Deploy" > "Manage deployments" (or "New deployment").
-// 4. Click the gear icon > select "Web app".
-// 5. Set:
-//    - Description: All In One Sync
-//    - Execute as: "Me"
-//    - Who has access: "Anyone"  <-- CRITICAL!
-// 6. Click "Deploy", authorize permissions, copy the Web App URL,
-//    and paste it into the app's Google Sheets Database tab!
-// ========================================================
-
-// Automatically linked to your Google Sheet:
-var TARGET_SPREADSHEET_ID = "${boundId}";
-
-function _getSpreadsheet() {
-  // 1. Active container sheet is 100% reliable when bound via Extensions > Apps Script
-  try {
-    var active = SpreadsheetApp.getActiveSpreadsheet();
-    if (active) return active;
-  } catch (err) {}
-
-  // 2. Open by explicit ID if provided and valid
-  if (TARGET_SPREADSHEET_ID && TARGET_SPREADSHEET_ID.length > 15 && TARGET_SPREADSHEET_ID.indexOf('http') === -1) {
-    try {
-      return SpreadsheetApp.openById(TARGET_SPREADSHEET_ID);
-    } catch (e) {}
-  }
-  return SpreadsheetApp.getActiveSpreadsheet();
-}
-
-// Helper: Normalize product names for comparison
-function _normName(str) {
-  if (!str) return '';
-  return String(str).toLowerCase()
-    .replace(/^lcd\\s+/i, '')
-    .replace(/^battery\\s+/i, '')
-    .replace(/^flex charger\\s+/i, '')
-    .replace(/\\biphone\\b/g, 'ip')
-    .replace(/\\bsamsung\\b/g, 'sam')
-    .replace(/[^a-z0-9]/g, ' ')
-    .replace(/\\s+/g, ' ')
-    .trim();
-}
-
-// SMART PRODUCT MATCHING: Normalize key (trim, collapse internal spaces, case-insensitive)
-function _normKey(str) {
-  return String(str || '').trim().replace(/\\s+/g, ' ').toLowerCase();
-}
-
-// Normalize Cargo / Shipping method ('by sea' vs 'by air')
-function _normShip(str) {
-  var s = String(str || '').trim().toLowerCase();
-  if (s.indexOf('sea') !== -1) return 'by sea';
-  return 'by air';
-}
-
-// Deduplicate 11-column rows: NEVER duplicate if (Product Name + Company + Cargo/Shipping) are all the same;
-// IF Company OR Cargo/Shipping is different, keep both as separate rows!
-function _dedupeProductRows(rows) {
-  var seen = {};
-  var result = [];
-  for (var i = 0; i < (rows || []).length; i++) {
-    var row = rows[i];
-    if (!row || !String(row[1] || '').trim()) continue;
-    var key = _normKey(row[1]) + '||' + _normKey(row[7]) + '||' + _normShip(row[8]);
-    if (!seen[key]) {
-      seen[key] = true;
-      result.push(row);
-    }
-  }
-  return result;
-}
-
-// SMART PRODUCT MATCHING: Detect exact 11-column indices without altering headers/formatting
-function _detectAllProductCols(sh) {
-  var lastR = sh.getLastRow();
-  var lastC = Math.max(sh.getLastColumn(), 11);
-  var values = lastR >= 1 ? sh.getRange(1, 1, lastR, lastC).getValues() : [[]];
-  var headers = (values[0] || []).map(function(h) { return String(h || '').trim().toLowerCase(); });
-
-  var idIdx = -1, nameIdx = -1, catIdx = -1, dIdx = -1, yuanIdx = -1, usdIdx = -1, salesIdx = -1;
-  var compIdx = -1, shipIdx = -1, originIdx = -1, dateIdx = -1;
-  for (var h = 0; h < headers.length; h++) {
-    var head = headers[h];
-    if (idIdx === -1 && (head === 'id' || head.indexOf('sku') !== -1 || head === 'product id' || head === 'part id')) idIdx = h;
-    if (nameIdx === -1 && (head.indexOf('name') !== -1 || head.indexOf('product') !== -1 || head.indexOf('model') !== -1) && head !== 'id' && head !== 'product id') nameIdx = h;
-    if (catIdx === -1 && (head.indexOf('category') !== -1 || head.indexOf('brand') !== -1)) catIdx = h;
-    if (dIdx === -1 && (head === 'price d' || head === 'd' || head.indexOf('dirham') !== -1 || (head.indexOf('price') !== -1 && head.indexOf('sale') === -1))) dIdx = h;
-    if (yuanIdx === -1 && (head.indexOf('yuan') !== -1 || head.indexOf('¥') !== -1 || head.indexOf('rmb') !== -1)) yuanIdx = h;
-    if (usdIdx === -1 && (head.indexOf('usd') !== -1 && head.indexOf('sale') === -1)) usdIdx = h;
-    if (salesIdx === -1 && (head.indexOf('sales') !== -1 || head.indexOf('sale') !== -1 || head.indexOf('retail') !== -1)) salesIdx = h;
-    if (compIdx === -1 && (head.indexOf('company') !== -1 || head.indexOf('supplier') !== -1 || head.indexOf('vendor') !== -1)) compIdx = h;
-    if (shipIdx === -1 && (head.indexOf('ship') !== -1 || head.indexOf('cargo') !== -1)) shipIdx = h;
-    if (originIdx === -1 && (head.indexOf('origin') !== -1 || head.indexOf('country') !== -1 || head.indexOf('from') !== -1)) originIdx = h;
-    if (dateIdx === -1 && (head.indexOf('date') !== -1 || head.indexOf('added') !== -1)) dateIdx = h;
-  }
-
-  if (idIdx === 0 && nameIdx === -1) nameIdx = 1;
-  else if (nameIdx === -1) nameIdx = 0;
-  if (catIdx === -1) catIdx = idIdx !== -1 ? 2 : 1;
-  if (dIdx === -1) dIdx = idIdx !== -1 ? 3 : 2;
-  if (yuanIdx === -1) yuanIdx = idIdx !== -1 ? 4 : 3;
-  if (usdIdx === -1) usdIdx = idIdx !== -1 ? 5 : 4;
-  if (salesIdx === -1) salesIdx = idIdx !== -1 ? 6 : 5;
-  if (compIdx === -1) compIdx = idIdx !== -1 ? 7 : 6;
-  if (shipIdx === -1) shipIdx = idIdx !== -1 ? 8 : 7;
-  if (originIdx === -1) originIdx = idIdx !== -1 ? 9 : 8;
-  if (dateIdx === -1) dateIdx = idIdx !== -1 ? 10 : 9;
-
-  return {
-    lastR: lastR,
-    lastC: lastC,
-    values: values,
-    idIdx: idIdx,
-    nameIdx: nameIdx,
-    catIdx: catIdx,
-    dIdx: dIdx,
-    yuanIdx: yuanIdx,
-    usdIdx: usdIdx,
-    salesIdx: salesIdx,
-    compIdx: compIdx,
-    shipIdx: shipIdx,
-    originIdx: originIdx,
-    dateIdx: dateIdx
-  };
-}
-
-// SMART PRODUCT MATCHING RULE 2: Generate a unique DX-XXXXXX Product ID never used by another row
-function _generateUniqueProductId(sh, preferredId) {
-  var info = _detectAllProductCols(sh);
-  var usedIds = {};
-  var maxDxNum = 0;
-  for (var r = 1; r < info.values.length; r++) {
-    var rawId = info.idIdx !== -1 ? String(info.values[r][info.idIdx] || '').trim() : '';
-    if (rawId) {
-      usedIds[rawId.toLowerCase()] = true;
-      var m = rawId.match(/^DX-(\\d+)$/i);
-      if (m) {
-        var num = parseInt(m[1], 10);
-        if (!isNaN(num) && num > maxDxNum) maxDxNum = num;
-      }
-    }
-  }
-  var cleanPref = String(preferredId || '').trim();
-  if (cleanPref && !usedIds[cleanPref.toLowerCase()]) {
-    return cleanPref;
-  }
-  var nextNum = maxDxNum + 1;
-  var candidate = 'DX-' + ('000000' + nextNum).slice(-6);
-  while (usedIds[candidate.toLowerCase()]) {
-    nextNum++;
-    candidate = 'DX-' + ('000000' + nextNum).slice(-6);
-  }
-  return candidate;
-}
-
-// SMART PRODUCT MATCHING (Name + Company + Cargo/Shipping):
-// Never duplicate if Name + Company + Cargo/Shipping are identical; if Company or Cargo/Shipping is different, treat as separate row.
-function _findSmartMatchingRows(sh, prodName, compName, shippingMethod) {
-  var info = _detectAllProductCols(sh);
-  var targetProd = _normKey(prodName);
-  var targetComp = _normKey(compName);
-  var targetShip = _normShip(shippingMethod);
-  var matchedRows = [];
-  if (!targetProd || info.lastR < 2) {
-    return { matchedRows: matchedRows, info: info };
-  }
-  for (var r = 2; r <= info.values.length; r++) {
-    var row = info.values[r - 1];
-    var rowProd = _normKey(row[info.nameIdx]);
-    var rowComp = info.compIdx !== -1 && info.compIdx < row.length ? _normKey(row[info.compIdx]) : '';
-    var rowShip = info.shipIdx !== -1 && info.shipIdx < row.length ? _normShip(row[info.shipIdx]) : 'by air';
-    if (rowProd === targetProd && rowComp === targetComp && rowShip === targetShip) {
-      matchedRows.push(r);
-    }
-  }
-  return { matchedRows: matchedRows, info: info };
-}
-
-// Write updated editable fields into an existing row in place while preserving Product ID and Date Added
-function _writeRowInPlacePreserveIdAndDate(sh, info, r, rowData) {
-  var existingRow = info.values[r - 1] || [];
-  var preservedId = info.idIdx !== -1 ? String(existingRow[info.idIdx] || '').trim() : '';
-  var preservedDate = info.dateIdx !== -1 ? existingRow[info.dateIdx] : '';
-
-  if (info.idIdx !== -1 && !preservedId) {
-    preservedId = _generateUniqueProductId(sh, rowData.id);
-    sh.getRange(r, info.idIdx + 1).setValue(preservedId);
-  }
-  if (rowData.name) sh.getRange(r, info.nameIdx + 1).setValue(String(rowData.name).trim());
-  if (rowData.cat) sh.getRange(r, info.catIdx + 1).setValue(String(rowData.cat).trim());
-  if (rowData.d !== undefined) sh.getRange(r, info.dIdx + 1).setValue(rowData.d);
-  if (rowData.yuan !== undefined) sh.getRange(r, info.yuanIdx + 1).setValue(rowData.yuan);
-  if (rowData.usd !== undefined) sh.getRange(r, info.usdIdx + 1).setValue(rowData.usd);
-  if (rowData.salesPrice !== undefined) sh.getRange(r, info.salesIdx + 1).setValue(rowData.salesPrice);
-  if (info.compIdx !== -1 && rowData.company !== undefined && String(rowData.company).trim() !== '') {
-    sh.getRange(r, info.compIdx + 1).setValue(String(rowData.company).trim());
-  }
-  if (info.shipIdx !== -1 && rowData.shippingMethod) {
-    var cleanShip = _normShip(rowData.shippingMethod) === 'by sea' ? 'By Sea' : 'By Air';
-    sh.getRange(r, info.shipIdx + 1).setValue(cleanShip);
-  }
-  if (info.originIdx !== -1 && rowData.origin) sh.getRange(r, info.originIdx + 1).setValue(rowData.origin);
-  if (info.dateIdx !== -1 && !preservedDate) {
-    preservedDate = rowData.date || new Date().toISOString().split('T')[0];
-    sh.getRange(r, info.dateIdx + 1).setValue(preservedDate);
-  }
-  return { id: preservedId, dateAdded: preservedDate };
-}
-
-// Clean any pre-existing duplicate rows on (Product Name + Company Name + Cargo/Shipping)
-// Keeps distinct Company or distinct Cargo/Shipping rows as separate rows!
-function _cleanupDuplicateProductRowsBy3Key(sh) {
-  var info = _detectAllProductCols(sh);
-  if (info.lastR < 2) return 0;
-  var seen = {};
-  var rowsToDelete = [];
-  for (var r = 2; r <= info.values.length; r++) {
-    var row = info.values[r - 1];
-    var pKey = _normKey(row[info.nameIdx]);
-    if (!pKey) continue;
-    var cKey = info.compIdx !== -1 && info.compIdx < row.length ? _normKey(row[info.compIdx]) : '';
-    var sKey = info.shipIdx !== -1 && info.shipIdx < row.length ? _normShip(row[info.shipIdx]) : 'by air';
-    var composite = pKey + '||' + cKey + '||' + sKey;
-    if (seen[composite]) {
-      rowsToDelete.push(r);
-    } else {
-      seen[composite] = r;
-    }
-  }
-  for (var i = rowsToDelete.length - 1; i >= 0; i--) {
-    sh.deleteRow(rowsToDelete[i]);
-  }
-  return rowsToDelete.length;
-}
-
-// SMART PRODUCT MATCHING UPSERT ENGINE (3-Field Key: Product Name + Company + Cargo/Shipping)
-function _upsertSmartProductRow(sh, rowData) {
-  var shipLabel = _normShip(rowData.shippingMethod) === 'by sea' ? 'By Sea' : 'By Air';
-  var matchRes = _findSmartMatchingRows(sh, rowData.name, rowData.company, shipLabel);
-  var matchedRows = matchRes.matchedRows;
-  var info = matchRes.info;
-
-  // Same Product Name + Same Company + Same Cargo/Shipping (1 or more matches) ->
-  // NEVER duplicate! Update the first matching row in place & remove any extra duplicates.
-  if (matchedRows.length >= 1) {
-    var targetRow = matchedRows[0];
-    var preserved = _writeRowInPlacePreserveIdAndDate(sh, info, targetRow, rowData);
-    var removedDuplicates = 0;
-    if (matchedRows.length > 1) {
-      for (var dIdx = matchedRows.length - 1; dIdx >= 1; dIdx--) {
-        sh.deleteRow(matchedRows[dIdx]);
-        removedDuplicates++;
-      }
-    }
-    return {
-      success: true,
-      updated: true,
-      added: false,
-      action: 'updated',
-      row: targetRow,
-      cleanedDuplicates: removedDuplicates,
-      id: preserved.id,
-      dateAdded: preserved.dateAdded,
-      productName: rowData.name,
-      company: rowData.company,
-      shippingMethod: shipLabel,
-      message: 'Updated existing row #' + targetRow + ' for "' + rowData.name + '" (' + (rowData.company || 'Default') + ' · ' + shipLabel + '). Never duplicated; preserved ID ' + preserved.id
-    };
-  }
-
-  // Different Company OR Different Cargo/Shipping (or New Product) -> Write to the NEW ROW with unique Product ID
-  var uniqueId = _generateUniqueProductId(sh, rowData.id);
-  var dateAdded = rowData.date || new Date().toISOString().split('T')[0];
-  var newRow = [
-    uniqueId,
-    String(rowData.name || '').trim(),
-    String(rowData.cat || 'General Spare Parts').trim(),
-    parseFloat(rowData.d || '0') || 0,
-    parseFloat(rowData.yuan || '0') || 0,
-    parseFloat(rowData.usd || '0') || 0,
-    parseFloat(rowData.salesPrice || '0') || 0,
-    String(rowData.company || '').trim(),
-    shipLabel,
-    rowData.origin || 'Dubai',
-    dateAdded
-  ];
-  if (newRow[1]) {
-    sh.appendRow(newRow);
-  }
-  return {
-    success: true,
-    added: true,
-    updated: false,
-    action: 'inserted',
-    row: sh.getLastRow(),
-    id: uniqueId,
-    dateAdded: dateAdded,
-    productName: newRow[1],
-    company: newRow[7],
-    shippingMethod: shipLabel,
-    message: 'Wrote NEW ROW for "' + newRow[1] + '" (' + (newRow[7] || 'Default') + ' · ' + shipLabel + ') with unique ID ' + uniqueId
-  };
-}
-
-function _matchProd(a, b) {
-  if (!a || !b) return false;
-  var rawA = String(a).toLowerCase().trim();
-  var rawB = String(b).toLowerCase().trim();
-  if (rawA === rawB) return true;
-  var nA = _normName(rawA);
-  var nB = _normName(rawB);
-  return (nA.length > 0 && nA === nB);
-}
-
-function _updateSheetRow(sh, oldTarget, newTarget, rowData) {
-  var lastR = sh.getLastRow();
-  if (lastR < 2) return false;
-  var info = _detectAllProductCols(sh);
-  var values = info.values;
-
-  // Primary matching key is normalized (Product Name + Company Name + Cargo/Shipping)
-  var compKey = _normKey(rowData.company);
-  var oldCompKey = _normKey(rowData.oldCompany || rowData.company);
-  var shipKey = _normShip(rowData.shippingMethod);
-  var oldShipKey = _normShip(rowData.oldShipping || rowData.shippingMethod);
-  var newProdKey = _normKey(newTarget || rowData.name);
-  var oldProdKey = _normKey(oldTarget);
-
-  var smartMatches = [];
-  for (var r = 2; r <= lastR; r++) {
-    var cellName = String(values[r - 1][info.nameIdx] || '').trim();
-    var cellComp = info.compIdx !== -1 ? String(values[r - 1][info.compIdx] || '').trim() : '';
-    var cellShip = info.shipIdx !== -1 ? String(values[r - 1][info.shipIdx] || '').trim() : '';
-    var rowProdKey = _normKey(cellName);
-    var rowCompKey = _normKey(cellComp);
-    var rowShipKey = _normShip(cellShip);
-    if ((rowProdKey === newProdKey && rowCompKey === compKey && rowShipKey === shipKey) ||
-        (oldProdKey && rowProdKey === oldProdKey && rowCompKey === oldCompKey && rowShipKey === oldShipKey)) {
-      smartMatches.push(r);
-    }
-  }
-
-  // Multiple matching rows already exist with same 3-field key -> Update first & delete extra duplicate rows
-  if (smartMatches.length > 1) {
-    _writeRowInPlacePreserveIdAndDate(sh, info, smartMatches[0], rowData);
-    for (var dIdx = smartMatches.length - 1; dIdx >= 1; dIdx--) {
-      sh.deleteRow(smartMatches[dIdx]);
-    }
-    return true;
-  }
-
-  // Single 3-field primary key match -> update row in place while preserving Product ID and Date Added
-  if (smartMatches.length === 1) {
-    _writeRowInPlacePreserveIdAndDate(sh, info, smartMatches[0], rowData);
-    return true;
-  }
-
-  // Fallback for legacy/category tabs: require same Company AND same Cargo/Shipping so distinct variants are never overwritten
-  for (var r = 2; r <= lastR; r++) {
-    var cellId = info.idIdx !== -1 ? String(values[r - 1][info.idIdx] || '').trim() : '';
-    var cellName = String(values[r - 1][info.nameIdx] || '').trim();
-    var cellComp = info.compIdx !== -1 ? String(values[r - 1][info.compIdx] || '').trim() : '';
-    var cellShip = info.shipIdx !== -1 ? String(values[r - 1][info.shipIdx] || '').trim() : '';
-
-    var matchById = (rowData.id && cellId && String(rowData.id).trim().toLowerCase() === cellId.toLowerCase());
-    var sameCompany = (!info.compIdx || info.compIdx === -1 || !_normKey(cellComp) || _normKey(cellComp) === compKey || _normKey(cellComp) === oldCompKey);
-    var sameShipping = (!info.shipIdx || info.shipIdx === -1 || !String(cellShip || '').trim() || _normShip(cellShip) === shipKey || _normShip(cellShip) === oldShipKey);
-    var matchByNameCompShip = (_matchProd(cellName, oldTarget) || _matchProd(cellName, newTarget)) && sameCompany && sameShipping;
-
-    if ((matchById && sameCompany && sameShipping) || matchByNameCompShip) {
-      _writeRowInPlacePreserveIdAndDate(sh, info, r, rowData);
-      return true;
-    }
-  }
-  return false;
-}
-
-function doGet(e) {
-  var lock = LockService.getScriptLock();
-  var hasLock = false;
-  var ss = _getSpreadsheet();
-  var params = (e && e.parameter) ? e.parameter : {};
-  var action = params ? params.action : null;
-
-  try {
-  if (action === 'add_product' || action === 'create_sheet_and_add_row' || action === 'update_product' || action === 'dedupe_products') {
-    try { hasLock = lock.tryLock(15000); } catch (lockErr) {}
-  }
-
-  if (action === 'dedupe_products') {
-    var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-    var removed = allProdSheet ? _cleanupDuplicateProductRowsBy3Key(allProdSheet) : 0;
-    return ContentService.createTextOutput(JSON.stringify({
-      success: true,
-      action: 'dedupe_products',
-      removedDuplicates: removed,
-      message: 'Removed ' + removed + ' duplicate rows matching (Product Name + Company + Cargo/Shipping).'
-    })).setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // 0. HEALTHCHECK / PING
-  if (action === 'ping' || action === 'test_connection') {
-    return ContentService.createTextOutput(JSON.stringify({
-      success: true,
-      status: 'connected',
-      spreadsheetName: ss ? ss.getName() : 'Google Sheet',
-      spreadsheetId: ss ? ss.getId() : '',
-      timestamp: new Date().toISOString()
-    })).setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // DIRECT ACTION DISPATCH FOR GET (SMART PRODUCT MATCHING RULES 1, 2, 3, 4)
-  if (action === 'add_product' || action === 'create_sheet_and_add_row') {
-    var targetSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-    if (!targetSheet) {
-      targetSheet = ss.insertSheet("ALL PRODUCT");
-      targetSheet.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-      targetSheet.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      targetSheet.setFrozenRows(1);
-    }
-
-    var rowData = {
-      id: String(params.id || params.sku || '').trim(),
-      name: String(params.name || params.productName || '').trim(),
-      cat: String(params.cat || params.category || 'General Spare Parts').trim(),
-      d: parseFloat(params.d || '0') || 0,
-      yuan: parseFloat(params.yuan || '0') || 0,
-      usd: parseFloat(params.usd || '0') || 0,
-      salesPrice: parseFloat(params.salesPrice || params.sales || '0') || 0,
-      company: String(params.company || params.companyName || '').trim(),
-      shippingMethod: String(params.shipping || params.shippingMethod || 'By Air').trim(),
-      origin: String(params.origin || 'Dubai').trim(),
-      date: String(params.date || new Date().toISOString().split('T')[0]).trim()
-    };
-
-    var upsertRes = _upsertSmartProductRow(targetSheet, rowData);
-    return ContentService.createTextOutput(JSON.stringify(upsertRes))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'format_all') {
-    var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-    if (allProdSheet) {
-      var lastR = allProdSheet.getLastRow();
-      if (lastR >= 2) {
-        allProdSheet.getRange(2, 1, lastR - 1, Math.max(allProdSheet.getLastColumn(), 11)).clearContent();
-      }
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'format_all', message: 'All products formatted in Google Sheets' }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'update_product') {
-    var oldTarget = String(params.oldName || params.productName || params.name || '').trim();
-    var newTarget = String(params.name || params.productName || params.oldName || '').trim();
-    var rowData = {
-      id: params.id || params.sku || '',
-      oldCompany: params.oldCompany || params.oldCompanyName || '',
-      oldShipping: params.oldShipping || params.oldShippingMethod || '',
-      name: newTarget,
-      cat: params.cat || params.category || 'General Spare Parts',
-      d: parseFloat(params.d || '0') || 0,
-      yuan: parseFloat(params.yuan || '0') || 0,
-      usd: parseFloat(params.usd || '0') || 0,
-      salesPrice: parseFloat(params.salesPrice || params.sales || '0') || 0,
-      company: params.company || params.companyName || '',
-      shippingMethod: params.shipping || params.shippingMethod || 'By Air',
-      origin: params.origin || '',
-      date: params.date || ''
-    };
-    var updated = false;
-
-    // 1. Primary target: "ALL PRODUCT" tab (11 Columns)
-    var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-    if (!allProdSheet) {
-      allProdSheet = ss.insertSheet("ALL PRODUCT");
-      allProdSheet.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-      allProdSheet.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      allProdSheet.setFrozenRows(1);
-    }
-
-    var updateRes = _updateSheetRow(allProdSheet, oldTarget, newTarget, rowData);
-    if (updateRes && updateRes.duplicateReview) {
-      return ContentService.createTextOutput(JSON.stringify({
-        success: false,
-        duplicate: true,
-        action: 'duplicate_review',
-        duplicateRows: updateRes.duplicateRows,
-        message: 'You already Have it - Multiple matching rows (' + updateRes.duplicateRows.join(', ') + ') found for "' + newTarget + '" + "' + rowData.company + '". Review duplicates.'
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-    updated = Boolean(updateRes);
-
-    // Also update any matching category tabs if they exist
-    var allSheets = ss.getSheets();
-    for (var s = 0; s < allSheets.length; s++) {
-      var sh = allSheets[s];
-      if (sh.getName() !== allProdSheet.getName()) {
-        _updateSheetRow(sh, oldTarget, newTarget, rowData);
-      }
-    }
-
-    // RULE 2: If no matching (Product Name + Company Name) row existed in ALL PRODUCT, insert new row with unique ID
-    if (!updated && rowData.name) {
-      var insertRes = _upsertSmartProductRow(allProdSheet, rowData);
-      if (insertRes && insertRes.duplicate) {
-        return ContentService.createTextOutput(JSON.stringify(insertRes)).setMimeType(ContentService.MimeType.JSON);
-      }
-      updated = true;
-    }
-
-    return ContentService.createTextOutput(JSON.stringify({
-      success: true,
-      updated: updated,
-      action: 'update_product',
-      productName: rowData.name,
-      d: rowData.d,
-      salesPrice: rowData.salesPrice
-    })).setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'delete_product') {
-    var targetId = String(params.id || params.sku || '').trim().toLowerCase();
-    var targetName = String(params.productName || params.name || '').trim();
-    var deleted = false;
-    var allSheets = ss.getSheets();
-    for (var s = 0; s < allSheets.length; s++) {
-      var sh = allSheets[s];
-      var lastR = sh.getLastRow();
-      if (lastR < 2) continue;
-      var numCols = Math.min(Math.max(sh.getLastColumn(), 2), 11);
-      var grid = sh.getRange(1, 1, lastR, numCols).getValues();
-      for (var r = lastR; r >= 2; r--) {
-        var cellA = String(grid[r - 1][0] || '').trim();
-        var cellB = String(grid[r - 1][1] || '').trim();
-        var matchId = targetId && (cellA.toLowerCase() === targetId || cellB.toLowerCase() === targetId);
-        var matchName = targetName && (_matchProd(cellA, targetName) || _matchProd(cellB, targetName));
-        if (matchId || matchName) {
-          sh.deleteRow(r);
-          deleted = true;
-        }
-      }
-    }
-    return ContentService.createTextOutput(JSON.stringify({
-      success: true,
-      deleted: deleted,
-      action: 'delete_product',
-      message: deleted ? ("Deleted " + (targetName || targetId)) : "Product not found"
-    })).setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // PHOTOS ACTIONS (add_photo, update_photo, delete_photo)
-  if (action === 'add_photo' || action === 'update_photo') {
-    var pSheet = ss.getSheetByName("Photos") || ss.getSheetByName("Photo") || ss.getSheetByName("Sawiro");
-    if (!pSheet) {
-      pSheet = ss.insertSheet("Photos");
-      pSheet.appendRow(["Photo Name", "Image URL / Link", "Description", "Brand / Category", "Date Added"]);
-      pSheet.getRange(1, 1, 1, 5).setFontWeight("bold").setBackground("#0b1324").setFontColor("#34d399");
-      pSheet.setFrozenRows(1);
-    }
-    var oldPName = String(params.oldName || params.name || '').trim();
-    var pName = String(params.name || params.photoName || '').trim();
-    var pUrl = String(params.url || params.link || '').trim();
-    var pDesc = String(params.description || params.desc || '').trim();
-    var pBrand = String(params.brand || params.cat || '').trim();
-    var pDate = String(params.createdAt || params.date || new Date().toISOString().split('T')[0]).trim();
-    var pRow = [pName, pUrl, pDesc, pBrand, pDate];
-
-    var pFound = false;
-    var pLastR = pSheet.getLastRow();
-    if (pLastR >= 2) {
-      var pColA = pSheet.getRange(1, 1, pLastR, 1).getValues();
-      for (var pr = 2; pr <= pLastR; pr++) {
-        var existingPName = String(pColA[pr - 1][0] || '').trim();
-        if (_matchProd(existingPName, oldPName) || _matchProd(existingPName, pName)) {
-          pSheet.getRange(pr, 1, 1, 5).setValues([pRow]);
-          pFound = true;
-          break;
-        }
-      }
-    }
-    if (!pFound && pName) {
-      pSheet.appendRow(pRow);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: action, name: pName }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'delete_photo') {
-    var pSheet = ss.getSheetByName("Photos") || ss.getSheetByName("Photo") || ss.getSheetByName("Sawiro");
-    if (pSheet && pSheet.getLastRow() >= 2) {
-      var delPName = String(params.name || params.photoName || '').trim();
-      var pLastR = pSheet.getLastRow();
-      var pColA = pSheet.getRange(1, 1, pLastR, 1).getValues();
-      for (var pr = pLastR; pr >= 2; pr--) {
-        if (_matchProd(String(pColA[pr - 1][0] || '').trim(), delPName)) {
-          pSheet.deleteRow(pr);
-        }
-      }
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'delete_photo' }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // COMPATIBLE LCDS ACTIONS (add_compat, update_compat, delete_compat)
-  if (action === 'add_compat' || action === 'update_compat') {
-    var cSheet = ss.getSheetByName("Compatible LCDs") || ss.getSheetByName("Compatibility") || ss.getSheetByName("Fits");
-    if (!cSheet) {
-      cSheet = ss.insertSheet("Compatible LCDs");
-      cSheet.appendRow(["Main Model (LCD)", "Compatible Models (Fits)", "Notes"]);
-      cSheet.getRange(1, 1, 1, 3).setFontWeight("bold").setBackground("#0b1324").setFontColor("#f59e0b");
-      cSheet.setFrozenRows(1);
-    }
-    var oldLcd = String(params.oldLcd || params.lcd || '').trim();
-    var cLcd = String(params.lcd || params.mainModel || '').trim();
-    var cFits = String(params.fits || params.compatibleModels || '').trim();
-    var cNote = String(params.note || '').trim();
-    var cRow = [cLcd, cFits, cNote];
-
-    var cFound = false;
-    var cLastR = cSheet.getLastRow();
-    if (cLastR >= 2) {
-      var cColA = cSheet.getRange(1, 1, cLastR, 1).getValues();
-      for (var cr = 2; cr <= cLastR; cr++) {
-        var existingLcd = String(cColA[cr - 1][0] || '').trim();
-        if (_matchProd(existingLcd, oldLcd) || _matchProd(existingLcd, cLcd)) {
-          cSheet.getRange(cr, 1, 1, 3).setValues([cRow]);
-          cFound = true;
-          break;
-        }
-      }
-    }
-    if (!cFound && cLcd) {
-      cSheet.appendRow(cRow);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: action, lcd: cLcd }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'delete_compat') {
-    var cSheet = ss.getSheetByName("Compatible LCDs") || ss.getSheetByName("Compatibility") || ss.getSheetByName("Fits");
-    if (cSheet && cSheet.getLastRow() >= 2) {
-      var delLcd = String(params.lcd || params.mainModel || '').trim();
-      var cLastR = cSheet.getLastRow();
-      var cColA = cSheet.getRange(1, 1, cLastR, 1).getValues();
-      for (var cr = cLastR; cr >= 2; cr--) {
-        if (_matchProd(String(cColA[cr - 1][0] || '').trim(), delLcd)) {
-          cSheet.deleteRow(cr);
-        }
-      }
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'delete_compat' }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // REGISTERED COMPANIES ACTIONS (add_company, update_company, delete_company, sync_all_companies)
-  if (action === 'add_company' || action === 'update_company') {
-    var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-    if (!compSheet) {
-      compSheet = ss.insertSheet("REGISTERED COMPANIES");
-      compSheet.appendRow(["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"]);
-      compSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      compSheet.setFrozenRows(1);
-    }
-    var oldCompName = String(params.oldName || params.oldCompanyName || params.name || '').trim();
-    var compName = String(params.name || params.companyName || '').trim();
-    var compPhone = String(params.phone || '').trim();
-    var compWa = String(params.whatsapp || '').trim();
-    var compLoc = String(params.location || '').trim();
-    var compCat = String(params.category || 'All LCD Screens').trim();
-    var compContact = String(params.contactPerson || '').trim();
-    var compStatus = String(params.status || 'active').trim();
-    var compNote = String(params.note || '').trim();
-    var compDate = String(params.createdAt || new Date().toISOString().split('T')[0]).trim();
-    var compRow = [compName, compPhone, compWa, compLoc, compCat, compContact, compStatus, compNote, compDate];
-
-    var compFound = false;
-    var compLastR = compSheet.getLastRow();
-    if (compLastR >= 2) {
-      var compColA = compSheet.getRange(1, 1, compLastR, 1).getValues();
-      for (var cr = 2; cr <= compLastR; cr++) {
-        var existingName = String(compColA[cr - 1][0] || '').trim();
-        if (_matchProd(existingName, oldCompName) || _matchProd(existingName, compName)) {
-          compSheet.getRange(cr, 1, 1, 9).setValues([compRow]);
-          compFound = true;
-          break;
-        }
-      }
-    }
-    if (!compFound && compName) {
-      compSheet.appendRow(compRow);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: action, company: compName }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'delete_company') {
-    var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-    if (compSheet && compSheet.getLastRow() >= 2) {
-      var delCompName = String(params.name || params.companyName || '').trim();
-      var compLastR = compSheet.getLastRow();
-      var compColA = compSheet.getRange(1, 1, compLastR, 1).getValues();
-      for (var cr = compLastR; cr >= 2; cr--) {
-        if (_matchProd(String(compColA[cr - 1][0] || '').trim(), delCompName)) {
-          compSheet.deleteRow(cr);
-        }
-      }
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'delete_company' }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'create_registered_companies_tab' || action === 'create_company_sheet') {
-    var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-    if (!compSheet) {
-      compSheet = ss.insertSheet("REGISTERED COMPANIES");
-    }
-    if (compSheet.getLastRow() < 1) {
-      compSheet.appendRow(["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"]);
-      compSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      compSheet.setFrozenRows(1);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'create_registered_companies_tab', created: true }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  if (action === 'sync_all_companies') {
-    var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-    if (!compSheet) {
-      compSheet = ss.insertSheet("REGISTERED COMPANIES");
-    } else {
-      compSheet.clear();
-    }
-    compSheet.appendRow(["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"]);
-    compSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-    compSheet.setFrozenRows(1);
-    var inRows = params.rows || [];
-    if (inRows.length > 0) {
-      compSheet.getRange(2, 1, inRows.length, 9).setValues(inRows);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'sync_all_companies', count: inRows.length }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  var sheets = ss.getSheets();
-  var allParts = [];
-  var allPhotos = [];
-  var allCompat = [];
-  var sheetsFound = [];
-
-  // 1. FIRST PRIORITY: Check for single consolidated "ALL PRODUCT" or "ALL PRODUCTS" sheet
-  var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-  if (allProdSheet && allProdSheet.getLastRow() >= 2) {
-    sheetsFound.push(allProdSheet.getName());
-    var lastRow = allProdSheet.getLastRow();
-    var lastCol = allProdSheet.getLastColumn();
-    var values = allProdSheet.getRange(1, 1, lastRow, lastCol).getValues();
-    var headers = values[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
-
-    var idIdx = -1, nameIdx = -1, catIdx = -1, dIdx = -1, yuanIdx = -1, usdIdx = -1, salesIdx = -1;
-    var compIdx = -1, shipIdx = -1, originIdx = -1;
-    for (var h = 0; h < headers.length; h++) {
-      var head = headers[h];
-      if (idIdx === -1 && (head === 'id' || head.indexOf('sku') !== -1 || head === 'product id' || head === 'part id')) idIdx = h;
-      if (nameIdx === -1 && (head.indexOf('name') !== -1 || head.indexOf('product') !== -1 || head.indexOf('model') !== -1) && head !== 'id' && head !== 'product id') nameIdx = h;
-      if (catIdx === -1 && (head.indexOf('category') !== -1 || head.indexOf('brand') !== -1 || head.indexOf('part') !== -1)) catIdx = h;
-      if (dIdx === -1 && (head === 'price d' || head === 'd' || head.indexOf('dirham') !== -1 || (head.indexOf('price') !== -1 && head.indexOf('sale') === -1))) dIdx = h;
-      if (yuanIdx === -1 && (head.indexOf('yuan') !== -1 || head.indexOf('¥') !== -1 || head.indexOf('rmb') !== -1)) yuanIdx = h;
-      if (usdIdx === -1 && (head.indexOf('usd') !== -1 && head.indexOf('sale') === -1)) usdIdx = h;
-      if (salesIdx === -1 && (head.indexOf('sales') !== -1 || head.indexOf('sale') !== -1 || head.indexOf('retail') !== -1)) salesIdx = h;
-      if (compIdx === -1 && (head.indexOf('company') !== -1 || head.indexOf('supplier') !== -1 || head.indexOf('vendor') !== -1)) compIdx = h;
-      if (shipIdx === -1 && (head.indexOf('ship') !== -1 || head.indexOf('cargo') !== -1)) shipIdx = h;
-      if (originIdx === -1 && (head.indexOf('origin') !== -1 || head.indexOf('country') !== -1 || head.indexOf('from') !== -1)) originIdx = h;
-    }
-
-    if (idIdx === 0 && nameIdx === -1 && headers.length > 1) nameIdx = 1;
-    else if (nameIdx === -1) nameIdx = 0;
-    if (catIdx === -1) catIdx = idIdx !== -1 ? 2 : 1;
-    if (dIdx === -1) dIdx = idIdx !== -1 ? 3 : 2;
-    if (yuanIdx === -1) yuanIdx = idIdx !== -1 ? 4 : 3;
-    if (usdIdx === -1) usdIdx = idIdx !== -1 ? 5 : 4;
-    if (salesIdx === -1) salesIdx = idIdx !== -1 ? 6 : 5;
-
-    for (var r = 1; r < values.length; r++) {
-      var row = values[r];
-      var name = String(row[nameIdx] || '').trim();
-      if (!name || name.toLowerCase() === 'product name') continue;
-
-      var rawCat = catIdx < row.length ? String(row[catIdx] || '').trim() : '';
-      var cat = rawCat || "General Spare Parts";
-      var rawD = dIdx < row.length ? String(row[dIdx] || '0').replace(/[^0-9.]/g, '') : '0';
-      var d = parseFloat(rawD) || 0;
-
-      var rawYuan = yuanIdx < row.length && row[yuanIdx] ? parseFloat(String(row[yuanIdx]).replace(/[^0-9.]/g, '')) : NaN;
-      var rawUsd = usdIdx < row.length && row[usdIdx] ? parseFloat(String(row[usdIdx]).replace(/[^0-9.]/g, '')) : NaN;
-      var rawSales = salesIdx < row.length && row[salesIdx] ? parseFloat(String(row[salesIdx]).replace(/[^0-9.]/g, '')) : NaN;
-
-      var baseUsd = d > 0 ? (d / 3.67) : 0;
-      var usd = !isNaN(rawUsd) && rawUsd > 0 ? rawUsd : Number(baseUsd.toFixed(2));
-      var yuan = !isNaN(rawYuan) && rawYuan > 0 ? rawYuan : Number((baseUsd * 7.23).toFixed(2));
-      var salesPrice = !isNaN(rawSales) && rawSales > 0 ? rawSales : usd;
-
-      var fallbackCompIdx = idIdx !== -1 ? 7 : 6;
-      var fallbackShipIdx = idIdx !== -1 ? 8 : 7;
-      var fallbackOriginIdx = idIdx !== -1 ? 9 : 8;
-      var companyName = compIdx !== -1 && compIdx < row.length ? String(row[compIdx] || '').trim() : (row.length > fallbackCompIdx ? String(row[fallbackCompIdx] || '').trim() : '');
-      var rawShip = shipIdx !== -1 && shipIdx < row.length ? String(row[shipIdx] || '').trim().toLowerCase() : (row.length > fallbackShipIdx ? String(row[fallbackShipIdx] || '').trim().toLowerCase() : '');
-      var rawOrigin = originIdx !== -1 && originIdx < row.length ? String(row[originIdx] || '').trim() : (row.length > fallbackOriginIdx ? String(row[fallbackOriginIdx] || '').trim() : '');
-      var shippingMethod = rawShip.indexOf('sea') !== -1 ? 'sea' : 'air';
-      var origin = rawOrigin ? (rawOrigin.toLowerCase().indexOf('china') !== -1 ? 'China' : (rawOrigin.toLowerCase().indexOf('dubai') !== -1 ? 'Dubai' : rawOrigin)) : (cat.indexOf('LCD') !== -1 ? 'China' : 'Dubai');
-      var rawId = idIdx !== -1 && idIdx < row.length ? String(row[idIdx] || '').trim() : '';
-
-      allParts.push({
-        id: rawId || ('part-' + r),
-        name: name,
-        cat: cat,
-        d: d,
-        yuan: yuan,
-        usd: usd,
-        salesPrice: salesPrice,
-        expense: 0,
-        companyName: companyName,
-        shippingMethod: shippingMethod,
-        origin: origin
-      });
-    }
-
-    // Deduplicate read results by (Product Name + Company + Cargo/Shipping)
-    var seenReadKeys = {};
-    var dedupedAllParts = [];
-    for (var dp = 0; dp < allParts.length; dp++) {
-      var rp = allParts[dp];
-      var rk = _normKey(rp.name) + '||' + _normKey(rp.companyName) + '||' + _normShip(rp.shippingMethod);
-      if (!seenReadKeys[rk]) {
-        seenReadKeys[rk] = true;
-        dedupedAllParts.push(rp);
-      }
-    }
-    allParts = dedupedAllParts;
-  }
-
-  // 2. FALLBACK: If no "ALL PRODUCT" sheet was found, scan individual category sheets
-  if (allParts.length === 0) {
-    for (var s = 0; s < sheets.length; s++) {
-      var sheet = sheets[s];
-      var sheetName = sheet.getName().trim();
-      var sLower = sheetName.toLowerCase();
-      
-      // Skip empty or cover tabs
-      var lastRow = sheet.getLastRow();
-      var lastCol = sheet.getLastColumn();
-      if (lastRow < 2 || lastCol < 2) continue;
-      if (sLower === 'photos' || sLower === 'photo' || sLower.indexOf('compat') !== -1 || sLower.indexOf('fits') !== -1) continue;
-
-      var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-      if (values.length < 2) continue;
-
-      sheetsFound.push(sheetName);
-      var headers = values[0].map(function(h) { return String(h || '').trim().toLowerCase(); });
-
-      var nameIdx = -1, catIdx = -1, dIdx = -1, yuanIdx = -1, usdIdx = -1, salesIdx = -1;
-      for (var h = 0; h < headers.length; h++) {
-        var head = headers[h];
-        if (nameIdx === -1 && (head.indexOf('name') !== -1 || head.indexOf('product') !== -1 || head.indexOf('model') !== -1)) nameIdx = h;
-        if (catIdx === -1 && (head.indexOf('category') !== -1 || head.indexOf('brand') !== -1 || head.indexOf('part') !== -1)) catIdx = h;
-        if (dIdx === -1 && (head === 'price d' || head === 'd' || head.indexOf('dirham') !== -1 || (head.indexOf('price') !== -1 && head.indexOf('sale') === -1))) dIdx = h;
-        if (yuanIdx === -1 && (head.indexOf('yuan') !== -1 || head.indexOf('¥') !== -1 || head.indexOf('rmb') !== -1)) yuanIdx = h;
-        if (usdIdx === -1 && (head.indexOf('usd') !== -1 && head.indexOf('sale') === -1)) usdIdx = h;
-        if (salesIdx === -1 && (head.indexOf('sales') !== -1 || head.indexOf('sale') !== -1 || head.indexOf('retail') !== -1)) salesIdx = h;
-      }
-
-      if (nameIdx === -1) nameIdx = 0;
-      if (catIdx === -1) catIdx = 1;
-      if (dIdx === -1) dIdx = 2;
-      if (yuanIdx === -1) yuanIdx = 3;
-      if (usdIdx === -1) usdIdx = 4;
-      if (salesIdx === -1) salesIdx = 5;
-
-      for (var r = 1; r < values.length; r++) {
-        var row = values[r];
-        var name = String(row[nameIdx] || '').trim();
-        if (!name || name.toLowerCase() === 'product name') continue;
-
-        var rawCat = catIdx < row.length ? String(row[catIdx] || '').trim() : '';
-        var cat = rawCat || sheetName;
-        var rawD = dIdx < row.length ? String(row[dIdx] || '0').replace(/[^0-9.]/g, '') : '0';
-        var d = parseFloat(rawD) || 0;
-
-        var rawYuan = yuanIdx < row.length && row[yuanIdx] ? parseFloat(String(row[yuanIdx]).replace(/[^0-9.]/g, '')) : NaN;
-        var rawUsd = usdIdx < row.length && row[usdIdx] ? parseFloat(String(row[usdIdx]).replace(/[^0-9.]/g, '')) : NaN;
-        var rawSales = salesIdx < row.length && row[salesIdx] ? parseFloat(String(row[salesIdx]).replace(/[^0-9.]/g, '')) : NaN;
-
-        var baseUsd = d > 0 ? (d / 3.67) : 0;
-        var usd = !isNaN(rawUsd) && rawUsd > 0 ? rawUsd : Number(baseUsd.toFixed(2));
-        var yuan = !isNaN(rawYuan) && rawYuan > 0 ? rawYuan : Number((baseUsd * 7.23).toFixed(2));
-        var salesPrice = !isNaN(rawSales) && rawSales > 0 ? rawSales : usd;
-
-        allParts.push({
-          name: name,
-          cat: cat,
-          d: d,
-          yuan: yuan,
-          usd: usd,
-          salesPrice: salesPrice,
-          expense: 0
-        });
-      }
-    }
-  }
-
-  // 3. Scan Photos & Compatible LCDs tabs
-  for (var s = 0; s < sheets.length; s++) {
-    var sheet = sheets[s];
-    var sLower = sheet.getName().trim().toLowerCase();
-    var lastRow = sheet.getLastRow();
-    var lastCol = sheet.getLastColumn();
-    if (lastRow < 2 || lastCol < 2) continue;
-
-    var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
-    if (values.length < 2) continue;
-
-    if (sLower === 'photos' || sLower === 'photo' || sLower === 'sawiro') {
-      for (var r = 1; r < values.length; r++) {
-        var pRow = values[r];
-        var pName = String(pRow[0] || '').trim();
-        var pUrl = String(pRow[1] || '').trim();
-        if (pName && pName.toLowerCase() !== 'photo name' && pName.toLowerCase() !== 'name') {
-          allPhotos.push({
-            name: pName,
-            url: pUrl,
-            description: String(pRow[2] || '').trim(),
-            brand: String(pRow[3] || '').trim(),
-            createdAt: String(pRow[4] || '').trim()
-          });
-        }
-      }
-    }
-
-    if (sLower.indexOf('compat') !== -1 || sLower.indexOf('fits') !== -1) {
-      for (var r = 1; r < values.length; r++) {
-        var cRow = values[r];
-        var cLcd = String(cRow[0] || '').trim();
-        var cFits = String(cRow[1] || '').trim();
-        if (cLcd && cLcd.toLowerCase() !== 'main model' && cLcd.toLowerCase() !== 'lcd') {
-          allCompat.push({
-            lcd: cLcd,
-            fits: cFits,
-            note: String(cRow[2] || '').trim()
-          });
-        }
-      }
-    }
-  }
-
-  // 4. Scan REGISTERED COMPANIES tab
-  var allCompanies = [];
-  var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Register Companies") || ss.getSheetByName("Shirkadaha");
-  if (compSheet && compSheet.getLastRow() >= 2) {
-    var compValues = compSheet.getRange(1, 1, compSheet.getLastRow(), Math.max(compSheet.getLastColumn(), 9)).getValues();
-    for (var cr = 1; cr < compValues.length; cr++) {
-      var compR = compValues[cr];
-      var cName = String(compR[0] || '').trim();
-      if (!cName || cName.toLowerCase() === 'company name') continue;
-      allCompanies.push({
-        id: 'comp-' + cr,
-        name: cName,
-        phoneNo: String(compR[1] || '').trim(),
-        whatsappNo: String(compR[2] || '').trim(),
-        location: String(compR[3] || '').trim(),
-        category: String(compR[4] || 'All LCD Screens').trim(),
-        contactPerson: String(compR[5] || '').trim(),
-        status: String(compR[6] || 'active').trim().toLowerCase() === 'blocked' ? 'blocked' : 'active',
-        note: String(compR[7] || '').trim(),
-        createdAt: String(compR[8] || '').trim()
-      });
-    }
-  }
-
-  // 5. Scan Price Tracker tab
-  var allPriceChanges = [];
-  var ptSheet = ss.getSheetByName("Price Tracker") || ss.getSheetByName("PRICE TRACKER") || ss.getSheetByName("Tracker");
-  if (ptSheet && ptSheet.getLastRow() >= 2) {
-    var ptValues = ptSheet.getRange(1, 1, ptSheet.getLastRow(), Math.max(ptSheet.getLastColumn(), 9)).getValues();
-    for (var ptr = 1; ptr < ptValues.length; ptr++) {
-      var ptR = ptValues[ptr];
-      var ptName = String(ptR[1] || '').trim();
-      if (!ptName || ptName.toLowerCase() === 'product name') continue;
-      var rawType = String(ptR[3] || '').toLowerCase();
-      var movementType = rawType.indexOf('increase') !== -1 ? 'increase' : (rawType.indexOf('decrease') !== -1 ? 'decrease' : 'new');
-      allPriceChanges.push({
-        id: 'pc-' + ptr,
-        date: String(ptR[0] || '').trim(),
-        name: ptName,
-        cat: String(ptR[2] || '').trim(),
-        type: movementType,
-        oldD: parseFloat(String(ptR[4] || '0').replace(/[^0-9.]/g, '')) || 0,
-        newD: parseFloat(String(ptR[5] || '0').replace(/[^0-9.]/g, '')) || 0,
-        deltaD: parseFloat(String(ptR[6] || '0').replace(/[^0-9.-]/g, '')) || 0,
-        percentage: parseFloat(String(ptR[7] || '0').replace(/[^0-9.-]/g, '')) || 0,
-        note: String(ptR[8] || '').trim()
-      });
-    }
-  }
-
-  var output = {
-    success: true,
-    parts: allParts,
-    companies: allCompanies,
-    priceChanges: allPriceChanges,
-    photos: allPhotos,
-    compat: allCompat,
-    sheetsFound: sheetsFound,
-    partsCount: allParts.length,
-    companiesCount: allCompanies.length,
-    priceChangesCount: allPriceChanges.length,
-    photosCount: allPhotos.length,
-    compatCount: allCompat.length,
-    timestamp: new Date().toISOString()
-  };
-
-  return ContentService.createTextOutput(JSON.stringify(output))
-    .setMimeType(ContentService.MimeType.JSON);
-  } finally {
-    if (hasLock) {
-      try {
-        SpreadsheetApp.flush();
-        lock.releaseLock();
-      } catch (le) {}
-    }
+    return buildAppsScriptCode(boundId || DEFAULT_SPREADSHEET_ID);
   }
 }
 
-function doPost(e) {
-  var lock = LockService.getScriptLock();
-  var hasLock = false;
-  try {
-    try { hasLock = lock.tryLock(15000); } catch (lockErr) {}
-    var ss = _getSpreadsheet();
-    var payload = {};
-    if (e && e.postData && e.postData.contents) {
-      try {
-        payload = JSON.parse(e.postData.contents);
-      } catch (jsonErr) {
-        payload = (e && e.parameter) ? e.parameter : {};
-      }
-    } else if (e && e.parameter) {
-      payload = e.parameter;
-    }
-    var action = payload ? payload.action : null;
-
-    if (action === 'dedupe_products') {
-      var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-      var removed = allProdSheet ? _cleanupDuplicateProductRowsBy3Key(allProdSheet) : 0;
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        action: 'dedupe_products',
-        removedDuplicates: removed,
-        message: 'Removed ' + removed + ' duplicate rows matching (Product Name + Company + Cargo/Shipping).'
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // 0. SMART PRODUCT MATCHING FOR ADD/UPSERT (RULES 1, 2, 3, 4)
-    if (action === 'add_product' || action === 'create_sheet_and_add_row') {
-      var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-      if (!allProdSheet) {
-        allProdSheet = ss.insertSheet("ALL PRODUCT");
-        allProdSheet.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-        allProdSheet.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-        allProdSheet.setFrozenRows(1);
-      }
-
-      var rawRow = payload.row || [];
-      var rowData = {
-        id: String(payload.id || payload.sku || payload.productId || rawRow[0] || '').trim(),
-        name: String(payload.name || payload.productName || rawRow[1] || '').trim(),
-        cat: String(payload.cat || payload.category || rawRow[2] || 'General Spare Parts').trim(),
-        d: parseFloat(payload.d !== undefined ? payload.d : (rawRow[3] || '0')) || 0,
-        yuan: parseFloat(payload.yuan !== undefined ? payload.yuan : (rawRow[4] || '0')) || 0,
-        usd: parseFloat(payload.usd !== undefined ? payload.usd : (rawRow[5] || '0')) || 0,
-        salesPrice: parseFloat(payload.salesPrice !== undefined ? payload.salesPrice : (payload.sales || rawRow[6] || '0')) || 0,
-        company: String(payload.company || payload.companyName || rawRow[7] || '').trim(),
-        shippingMethod: String(payload.shipping || payload.shippingMethod || rawRow[8] || 'By Air').trim(),
-        origin: String(payload.origin || rawRow[9] || 'Dubai').trim(),
-        date: String(payload.date || rawRow[10] || new Date().toISOString().split('T')[0]).trim()
-      };
-
-      var upsertRes = _upsertSmartProductRow(allProdSheet, rowData);
-
-      // Keep matching category tab synchronized (only when inserted or updated, never on duplicate_review)
-      var catSheetName = payload.sheetName || payload.cat || payload.category || rowData.cat;
-      if (upsertRes.success && catSheetName && catSheetName !== "ALL PRODUCT" && catSheetName !== "ALL PRODUCTS") {
-        var catSheet = ss.getSheetByName(catSheetName);
-        if (catSheet && rowData.name) {
-          if (upsertRes.action === 'updated') {
-            _updateSheetRow(catSheet, rowData.name, rowData.name, rowData);
-          } else if (upsertRes.action === 'inserted') {
-            _upsertSmartProductRow(catSheet, {
-              id: upsertRes.id,
-              name: rowData.name,
-              cat: rowData.cat,
-              d: rowData.d,
-              yuan: rowData.yuan,
-              usd: rowData.usd,
-              salesPrice: rowData.salesPrice,
-              company: rowData.company,
-              shippingMethod: rowData.shippingMethod,
-              origin: rowData.origin,
-              date: upsertRes.dateAdded
-            });
-          }
-        }
-      }
-
-      return ContentService.createTextOutput(JSON.stringify(upsertRes))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // FORMAT ALL PRODUCTS FROM GOOGLE SHEETS
-    if (action === 'format_all') {
-      var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-      if (allProdSheet) {
-        var lastR = allProdSheet.getLastRow();
-        if (lastR >= 2) {
-          allProdSheet.getRange(2, 1, lastR - 1, Math.max(allProdSheet.getLastColumn(), 11)).clearContent();
-        }
-      }
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        action: 'format_all',
-        message: 'All products formatted in Google Sheets'
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // 1. UPDATE PRODUCT DIRECTLY IN GOOGLE SHEETS (3-Field Key: Product Name + Company + Cargo/Shipping)
-    if (action === 'update_product') {
-      var oldTarget = String(payload.oldName || payload.productName || payload.name || '').trim();
-      var newTarget = String(payload.productName || payload.name || payload.oldName || '').trim();
-      var rowData = {
-        id: payload.id || payload.sku || '',
-        oldCompany: payload.oldCompany || payload.oldCompanyName || '',
-        oldShipping: payload.oldShipping || payload.oldShippingMethod || '',
-        name: newTarget,
-        cat: payload.cat || payload.category || 'General Spare Parts',
-        d: parseFloat(payload.d || '0') || 0,
-        yuan: parseFloat(payload.yuan || '0') || 0,
-        usd: parseFloat(payload.usd || '0') || 0,
-        salesPrice: parseFloat(payload.salesPrice || payload.sales || '0') || 0,
-        company: payload.company || payload.companyName || '',
-        shippingMethod: payload.shipping || payload.shippingMethod || 'By Air',
-        origin: payload.origin || '',
-        date: payload.date || ''
-      };
-      var updated = false;
-
-      // 1. Primary target: "ALL PRODUCT" tab (11 Columns)
-      var allProdSheet = ss.getSheetByName("ALL PRODUCT") || ss.getSheetByName("ALL PRODUCTS");
-      if (!allProdSheet) {
-        allProdSheet = ss.insertSheet("ALL PRODUCT");
-        allProdSheet.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-        allProdSheet.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-        allProdSheet.setFrozenRows(1);
-      }
-
-      var updateRes = _updateSheetRow(allProdSheet, oldTarget, newTarget, rowData);
-      if (updateRes && updateRes.duplicateReview) {
-        return ContentService.createTextOutput(JSON.stringify({
-          success: false,
-          duplicate: true,
-          action: 'duplicate_review',
-          duplicateRows: updateRes.duplicateRows,
-          message: 'You already Have it - Multiple matching rows (' + updateRes.duplicateRows.join(', ') + ') found for "' + newTarget + '" + "' + rowData.company + '". Review duplicates.'
-        })).setMimeType(ContentService.MimeType.JSON);
-      }
-      updated = Boolean(updateRes);
-
-      // Also update any other category tabs
-      var allSheets = ss.getSheets();
-      for (var s = 0; s < allSheets.length; s++) {
-        var sh = allSheets[s];
-        if (sh.getName() !== allProdSheet.getName()) {
-          _updateSheetRow(sh, oldTarget, newTarget, rowData);
-        }
-      }
-
-      // RULE 2: If no matching (Product Name + Company Name) row was found, insert new supplier row with unique ID
-      if (!updated && rowData.name) {
-        var insertRes = _upsertSmartProductRow(allProdSheet, rowData);
-        if (insertRes && insertRes.duplicate) {
-          return ContentService.createTextOutput(JSON.stringify(insertRes)).setMimeType(ContentService.MimeType.JSON);
-        }
-        updated = true;
-      }
-
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        updated: updated,
-        message: updated ? "Updated " + rowData.name + " (" + rowData.d + " D)" : "Processed " + rowData.name,
-        productName: rowData.name,
-        d: rowData.d,
-        salesPrice: rowData.salesPrice
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // 2. DELETE SINGLE PRODUCT FROM GOOGLE SHEETS (Searches ALL PRODUCT and all other tabs by ID and Name)
-    if (action === 'delete_product') {
-      var targetId = String(payload.id || payload.sku || '').trim().toLowerCase();
-      var targetName = String(payload.productName || payload.name || '').trim();
-      var deleted = false;
-      var sheets = ss.getSheets();
-
-      for (var s = 0; s < sheets.length; s++) {
-        var sh = sheets[s];
-        var lastR = sh.getLastRow();
-        if (lastR < 2) continue;
-        var numCols = Math.min(Math.max(sh.getLastColumn(), 2), 11);
-        var grid = sh.getRange(1, 1, lastR, numCols).getValues();
-        for (var r = lastR; r >= 2; r--) {
-          var cellA = String(grid[r - 1][0] || '').trim();
-          var cellB = String(grid[r - 1][1] || '').trim();
-          var matchId = targetId && (cellA.toLowerCase() === targetId || cellB.toLowerCase() === targetId);
-          var matchName = targetName && (_matchProd(cellA, targetName) || _matchProd(cellB, targetName));
-          if (matchId || matchName) {
-            sh.deleteRow(r);
-            deleted = true;
-          }
-        }
-      }
-
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        deleted: deleted,
-        message: deleted ? ("Deleted " + (targetName || targetId)) : "Product not found"
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // 2. BULK DELETE MULTIPLE PRODUCTS FROM GOOGLE SHEETS
-    if (action === 'bulk_delete_products' && (payload.productNames || payload.ids)) {
-      var nameSet = {};
-      var idSet = {};
-      if (payload.productNames) {
-        for (var i = 0; i < payload.productNames.length; i++) {
-          nameSet[String(payload.productNames[i]).trim().toLowerCase()] = true;
-        }
-      }
-      if (payload.ids) {
-        for (var i = 0; i < payload.ids.length; i++) {
-          idSet[String(payload.ids[i]).trim().toLowerCase()] = true;
-        }
-      }
-      var count = 0;
-      var sheets = ss.getSheets();
-      for (var s = 0; s < sheets.length; s++) {
-        var sh = sheets[s];
-        var lastR = sh.getLastRow();
-        if (lastR < 2) continue;
-        var numCols = Math.min(Math.max(sh.getLastColumn(), 2), 11);
-        var grid = sh.getRange(1, 1, lastR, numCols).getValues();
-        for (var r = lastR; r >= 2; r--) {
-          var valA = String(grid[r - 1][0] || '').trim().toLowerCase();
-          var valB = String(grid[r - 1][1] || '').trim().toLowerCase();
-          if (idSet[valA] || idSet[valB] || nameSet[valA] || nameSet[valB]) {
-            sh.deleteRow(r);
-            count++;
-          }
-        }
-      }
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        count: count,
-        message: "Deleted " + count + " rows"
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // PHOTOS ACTIONS (add_photo, update_photo, delete_photo)
-    if (action === 'add_photo' || action === 'update_photo') {
-      var pSheet = ss.getSheetByName("Photos") || ss.getSheetByName("Photo") || ss.getSheetByName("Sawiro");
-      if (!pSheet) {
-        pSheet = ss.insertSheet("Photos");
-        pSheet.appendRow(["Photo Name", "Image URL / Link", "Description", "Brand / Category", "Date Added"]);
-        pSheet.getRange(1, 1, 1, 5).setFontWeight("bold").setBackground("#0b1324").setFontColor("#34d399");
-        pSheet.setFrozenRows(1);
-      }
-      var oldPName = String(payload.oldName || payload.name || '').trim();
-      var pName = String(payload.name || payload.photoName || '').trim();
-      var pUrl = String(payload.url || payload.link || '').trim();
-      var pDesc = String(payload.description || payload.desc || '').trim();
-      var pBrand = String(payload.brand || payload.cat || '').trim();
-      var pDate = String(payload.createdAt || payload.date || new Date().toISOString().split('T')[0]).trim();
-      var pRow = [pName, pUrl, pDesc, pBrand, pDate];
-
-      var pFound = false;
-      var pLastR = pSheet.getLastRow();
-      if (pLastR >= 2) {
-        var pColA = pSheet.getRange(1, 1, pLastR, 1).getValues();
-        for (var pr = 2; pr <= pLastR; pr++) {
-          var existingPName = String(pColA[pr - 1][0] || '').trim();
-          if (_matchProd(existingPName, oldPName) || _matchProd(existingPName, pName)) {
-            pSheet.getRange(pr, 1, 1, 5).setValues([pRow]);
-            pFound = true;
-            break;
-          }
-        }
-      }
-      if (!pFound && pName) {
-        pSheet.appendRow(pRow);
-      }
-      return ContentService.createTextOutput(JSON.stringify({ success: true, action: action, name: pName }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    if (action === 'delete_photo') {
-      var pSheet = ss.getSheetByName("Photos") || ss.getSheetByName("Photo") || ss.getSheetByName("Sawiro");
-      if (pSheet && pSheet.getLastRow() >= 2) {
-        var delPName = String(payload.name || payload.photoName || '').trim();
-        var pLastR = pSheet.getLastRow();
-        var pColA = pSheet.getRange(1, 1, pLastR, 1).getValues();
-        for (var pr = pLastR; pr >= 2; pr--) {
-          if (_matchProd(String(pColA[pr - 1][0] || '').trim(), delPName)) {
-            pSheet.deleteRow(pr);
-          }
-        }
-      }
-      return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'delete_photo' }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // COMPATIBLE LCDS ACTIONS (add_compat, update_compat, delete_compat)
-    if (action === 'add_compat' || action === 'update_compat') {
-      var cSheet = ss.getSheetByName("Compatible LCDs") || ss.getSheetByName("Compatibility") || ss.getSheetByName("Fits");
-      if (!cSheet) {
-        cSheet = ss.insertSheet("Compatible LCDs");
-        cSheet.appendRow(["Main Model (LCD)", "Compatible Models (Fits)", "Notes"]);
-        cSheet.getRange(1, 1, 1, 3).setFontWeight("bold").setBackground("#0b1324").setFontColor("#f59e0b");
-        cSheet.setFrozenRows(1);
-      }
-      var oldLcd = String(payload.oldLcd || payload.lcd || '').trim();
-      var cLcd = String(payload.lcd || payload.mainModel || '').trim();
-      var cFits = String(payload.fits || payload.compatibleModels || '').trim();
-      var cNote = String(payload.note || '').trim();
-      var cRow = [cLcd, cFits, cNote];
-
-      var cFound = false;
-      var cLastR = cSheet.getLastRow();
-      if (cLastR >= 2) {
-        var cColA = cSheet.getRange(1, 1, cLastR, 1).getValues();
-        for (var cr = 2; cr <= cLastR; cr++) {
-          var existingLcd = String(cColA[cr - 1][0] || '').trim();
-          if (_matchProd(existingLcd, oldLcd) || _matchProd(existingLcd, cLcd)) {
-            cSheet.getRange(cr, 1, 1, 3).setValues([cRow]);
-            cFound = true;
-            break;
-          }
-        }
-      }
-      if (!cFound && cLcd) {
-        cSheet.appendRow(cRow);
-      }
-      return ContentService.createTextOutput(JSON.stringify({ success: true, action: action, lcd: cLcd }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    if (action === 'delete_compat') {
-      var cSheet = ss.getSheetByName("Compatible LCDs") || ss.getSheetByName("Compatibility") || ss.getSheetByName("Fits");
-      if (cSheet && cSheet.getLastRow() >= 2) {
-        var delLcd = String(payload.lcd || payload.mainModel || '').trim();
-        var cLastR = cSheet.getLastRow();
-        var cColA = cSheet.getRange(1, 1, cLastR, 1).getValues();
-        for (var cr = cLastR; cr >= 2; cr--) {
-          if (_matchProd(String(cColA[cr - 1][0] || '').trim(), delLcd)) {
-            cSheet.deleteRow(cr);
-          }
-        }
-      }
-      return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'delete_compat' }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // REGISTERED COMPANIES ACTIONS (add_company, update_company, delete_company)
-    if (action === 'add_company' || action === 'update_company') {
-      var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-      if (!compSheet) {
-        compSheet = ss.insertSheet("REGISTERED COMPANIES");
-        compSheet.appendRow(["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"]);
-        compSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-        compSheet.setFrozenRows(1);
-      }
-      var oldCompName = String(payload.oldName || payload.oldCompanyName || payload.name || '').trim();
-      var compName = String(payload.name || payload.companyName || '').trim();
-      var compPhone = String(payload.phone || '').trim();
-      var compWa = String(payload.whatsapp || '').trim();
-      var compLoc = String(payload.location || '').trim();
-      var compCat = String(payload.category || 'All LCD Screens (Multi-Brand)').trim();
-      var compContact = String(payload.contactPerson || '').trim();
-      var compStatus = String(payload.status || 'preferred').trim();
-      var compNote = String(payload.note || '').trim();
-      var compDate = String(payload.createdAt || new Date().toISOString().split('T')[0]).trim();
-      var compRow = [compName, compPhone, compWa, compLoc, compCat, compContact, compStatus, compNote, compDate];
-
-      var compFound = false;
-      var compLastR = compSheet.getLastRow();
-      if (compLastR >= 2) {
-        var compColA = compSheet.getRange(1, 1, compLastR, 1).getValues();
-        for (var cr = 2; cr <= compLastR; cr++) {
-          var existingName = String(compColA[cr - 1][0] || '').trim();
-          if (_matchProd(existingName, oldCompName) || _matchProd(existingName, compName)) {
-            compSheet.getRange(cr, 1, 1, 9).setValues([compRow]);
-            compFound = true;
-            break;
-          }
-        }
-      }
-      if (!compFound && compName) {
-        compSheet.appendRow(compRow);
-      }
-      return ContentService.createTextOutput(JSON.stringify({ success: true, action: action, company: compName }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    if (action === 'delete_company') {
-      var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-      if (compSheet && compSheet.getLastRow() >= 2) {
-        var delCompName = String(payload.name || payload.companyName || '').trim();
-        var compLastR = compSheet.getLastRow();
-        var compColA = compSheet.getRange(1, 1, compLastR, 1).getValues();
-        for (var cr = compLastR; cr >= 2; cr--) {
-          if (_matchProd(String(compColA[cr - 1][0] || '').trim(), delCompName)) {
-            compSheet.deleteRow(cr);
-          }
-        }
-      }
-      return ContentService.createTextOutput(JSON.stringify({ success: true, action: 'delete_company' }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // 3A. COMPLETE SUITE BACKUP: Backs up ALL 5 collections into dedicated tabs
-    if (action === 'backup_complete') {
-      var partRows = _dedupeProductRows(payload.partRows || []);
-      var companyRows = payload.companyRows || [];
-      var trackerRows = payload.trackerRows || [];
-      var photoRows = payload.photoRows || [];
-      var compatRows = payload.compatRows || [];
-
-      // 1. ALL PRODUCT Tab (11 Columns with ID in Col A)
-      var sh = ss.getSheetByName("ALL PRODUCT");
-      if (!sh) {
-        sh = ss.insertSheet("ALL PRODUCT");
-      } else {
-        sh.clearContents();
-      }
-      sh.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-      sh.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      sh.setFrozenRows(1);
-      if (partRows.length > 0) {
-        sh.getRange(2, 1, partRows.length, partRows[0].length).setValues(partRows);
-      }
-
-      // 2. REGISTERED COMPANIES Tab (9 Columns)
-      var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Register Companies");
-      if (!compSheet) {
-        compSheet = ss.insertSheet("REGISTERED COMPANIES");
-      } else {
-        compSheet.clearContents();
-      }
-      compSheet.appendRow(["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"]);
-      compSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      compSheet.setFrozenRows(1);
-      if (companyRows.length > 0) {
-        compSheet.getRange(2, 1, companyRows.length, companyRows[0].length).setValues(companyRows);
-      }
-
-      // 3. Price Tracker Tab (9 Columns)
-      var ptSheet = ss.getSheetByName("Price Tracker") || ss.getSheetByName("PRICE TRACKER");
-      if (!ptSheet) {
-        ptSheet = ss.insertSheet("Price Tracker");
-      } else {
-        ptSheet.clearContents();
-      }
-      ptSheet.appendRow(["Date", "Product Name", "Category", "Movement Type", "Old Price D", "New Price D", "Price Delta (D)", "Change %", "Notes / Supplier"]);
-      ptSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      ptSheet.setFrozenRows(1);
-      if (trackerRows.length > 0) {
-        ptSheet.getRange(2, 1, trackerRows.length, trackerRows[0].length).setValues(trackerRows);
-      }
-
-      // 4. Photos Tab (5 Columns)
-      var photoSheet = ss.getSheetByName("Photos");
-      if (!photoSheet) {
-        photoSheet = ss.insertSheet("Photos");
-      } else {
-        photoSheet.clearContents();
-      }
-      photoSheet.appendRow(["Photo Name", "Image URL / Link", "Description", "Brand / Category", "Date Added"]);
-      photoSheet.getRange(1, 1, 1, 5).setFontWeight("bold").setBackground("#0b1324").setFontColor("#34d399");
-      photoSheet.setFrozenRows(1);
-      if (photoRows.length > 0) {
-        photoSheet.getRange(2, 1, photoRows.length, photoRows[0].length).setValues(photoRows);
-      }
-
-      // 5. Compatible LCDs Tab (3 Columns)
-      var compatSheet = ss.getSheetByName("Compatible LCDs");
-      if (!compatSheet) {
-        compatSheet = ss.insertSheet("Compatible LCDs");
-      } else {
-        compatSheet.clearContents();
-      }
-      compatSheet.appendRow(["Main Model (LCD)", "Compatible Models (Fits)", "Notes"]);
-      compatSheet.getRange(1, 1, 1, 3).setFontWeight("bold").setBackground("#0b1324").setFontColor("#f59e0b");
-      compatSheet.setFrozenRows(1);
-      if (compatRows.length > 0) {
-        compatSheet.getRange(2, 1, compatRows.length, compatRows[0].length).setValues(compatRows);
-      }
-
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        action: 'backup_complete',
-        counts: {
-          parts: partRows.length,
-          companies: companyRows.length,
-          priceChanges: trackerRows.length,
-          photos: photoRows.length,
-          compat: compatRows.length
-        },
-        message: "Successfully backed up Complete Suite (" + partRows.length + " products, " + companyRows.length + " companies, " + trackerRows.length + " price movements) to Google Sheets!"
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // 3B. 1-SHEET ALL-IN-ONE BACKUP: Consolidates ALL categories into 1 sheet named "ALL PRODUCT"
-    if (action === 'backup_all_in_one') {
-      var partsList = payload.parts || payload.items || [];
-      var sh = ss.getSheetByName("ALL PRODUCT");
-      if (!sh) {
-        sh = ss.insertSheet("ALL PRODUCT");
-      } else {
-        sh.clearContents();
-      }
-
-      // Add bold header (Strict 11 Columns matching Row 3 format)
-      sh.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-      sh.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      sh.setFrozenRows(1);
-
-      var rawRowsToAdd = [];
-      for (var i = 0; i < partsList.length; i++) {
-        if (partsList[i].row) {
-          rawRowsToAdd.push(partsList[i].row);
-        }
-      }
-      var rowsToAdd = _dedupeProductRows(rawRowsToAdd);
-
-      if (rowsToAdd.length > 0) {
-        var numCols = rowsToAdd[0].length;
-        sh.getRange(2, 1, rowsToAdd.length, numCols).setValues(rowsToAdd);
-      }
-
-      // Photos Tab Backup
-      if (payload.photos && payload.photos.length > 0) {
-        var photoSheet = ss.getSheetByName("Photos");
-        if (!photoSheet) {
-          photoSheet = ss.insertSheet("Photos");
-        } else {
-          photoSheet.clearContents();
-        }
-        photoSheet.appendRow(["Photo Name", "Image URL / Link", "Description", "Brand / Category", "Date Added"]);
-        photoSheet.getRange(1, 1, 1, 5).setFontWeight("bold").setBackground("#0b1324").setFontColor("#34d399");
-        photoSheet.setFrozenRows(1);
-        var photoRows = payload.photos.map(function(ph) {
-          return [ph.name || '', ph.url || '', ph.description || '', ph.brand || ph.category || '', ph.createdAt || ''];
-        });
-        if (photoRows.length > 0) {
-          photoSheet.getRange(2, 1, photoRows.length, 5).setValues(photoRows);
-        }
-      }
-
-      // Compatible LCDs Tab Backup
-      if (payload.compat && payload.compat.length > 0) {
-        var compatSheet = ss.getSheetByName("Compatible LCDs");
-        if (!compatSheet) {
-          compatSheet = ss.insertSheet("Compatible LCDs");
-        } else {
-          compatSheet.clearContents();
-        }
-        compatSheet.appendRow(["Main Model (LCD)", "Compatible Models (Fits)", "Notes"]);
-        compatSheet.getRange(1, 1, 1, 3).setFontWeight("bold").setBackground("#0b1324").setFontColor("#f59e0b");
-        compatSheet.setFrozenRows(1);
-        var compatRows = payload.compat.map(function(c) {
-          return [c.lcd || '', c.fits || '', c.note || ''];
-        });
-        if (compatRows.length > 0) {
-          compatSheet.getRange(2, 1, compatRows.length, 3).setValues(compatRows);
-        }
-      }
-
-      // REGISTERED COMPANIES Tab Backup in All-In-One Mode
-      var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-      if (!compSheet) {
-        compSheet = ss.insertSheet("REGISTERED COMPANIES");
-      } else {
-        compSheet.clearContents();
-      }
-      compSheet.appendRow(["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"]);
-      compSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      compSheet.setFrozenRows(1);
-      if (payload.companies && payload.companies.length > 0) {
-        var compRows = payload.companies.map(function(c) {
-          return [
-            c.name || '',
-            c.phoneNo || c.phone || '',
-            c.whatsappNo || c.whatsapp || '',
-            c.location || '',
-            c.category || 'All LCD Screens',
-            c.contactPerson || '',
-            c.status || 'active',
-            c.note || '',
-            c.createdAt || ''
-          ];
-        });
-        if (compRows.length > 0) {
-          compSheet.getRange(2, 1, compRows.length, 9).setValues(compRows);
-        }
-      }
-
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        count: rowsToAdd.length,
-        message: "Successfully backed up " + rowsToAdd.length + " products into 1 sheet named 'ALL PRODUCT' and created 'REGISTERED COMPANIES' tab!"
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    // 4. MULTI-TAB BATCH BACKUP: Splits into individual category sheets (Every Category is its own Spreadsheet tab)
-    if (action === 'batch_backup_all') {
-      var partsList = payload.parts || payload.items || [];
-      var bySheet = payload.byCategory || {};
-
-      // If byCategory wasn't provided directly, group items by category name
-      if (Object.keys(bySheet).length === 0) {
-        for (var i = 0; i < partsList.length; i++) {
-          var item = partsList[i];
-          var sName = item.category || (item.row ? item.row[1] : null) || item.sheetName || "General Spare Parts";
-          sName = String(sName).trim();
-          if (!bySheet[sName]) bySheet[sName] = [];
-          if (item.row) {
-            bySheet[sName].push(item.row);
-          }
-        }
-      }
-
-      // Also create or refresh master "ALL PRODUCT" tab
-      var masterSheet = ss.getSheetByName("ALL PRODUCT");
-      if (!masterSheet) {
-        masterSheet = ss.insertSheet("ALL PRODUCT");
-      } else {
-        masterSheet.clearContents();
-      }
-      masterSheet.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-      masterSheet.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      masterSheet.setFrozenRows(1);
-      var rawMasterRows = [];
-      for (var i = 0; i < partsList.length; i++) {
-        if (partsList[i].row) rawMasterRows.push(partsList[i].row);
-      }
-      var allMasterRows = _dedupeProductRows(rawMasterRows);
-      if (allMasterRows.length > 0) {
-        var numMasterCols = allMasterRows[0].length;
-        masterSheet.getRange(2, 1, allMasterRows.length, numMasterCols).setValues(allMasterRows);
-      }
-
-      // Process EVERY category tab: clear contents and overwrite cleanly (prevents row duplication)
-      var allExistingSheets = ss.getSheets();
-      for (var catName in bySheet) {
-        var cleanTabName = String(catName).replace(/[\\/\\?*\[\]:]/g, " - ").replace(/\s+/g, " ").trim();
-        if (cleanTabName.startsWith("'")) cleanTabName = cleanTabName.substring(1);
-        if (cleanTabName.endsWith("'")) cleanTabName = cleanTabName.substring(0, cleanTabName.length - 1);
-        if (!cleanTabName) cleanTabName = "General Spare Parts";
-        if (cleanTabName.length > 85) cleanTabName = cleanTabName.substring(0, 85);
-
-        var sh = ss.getSheetByName(cleanTabName);
-        if (!sh) {
-          for (var sIdx = 0; sIdx < allExistingSheets.length; sIdx++) {
-            var esName = allExistingSheets[sIdx].getName().trim().toLowerCase();
-            if (esName === cleanTabName.toLowerCase() || esName === String(catName).trim().toLowerCase()) {
-              sh = allExistingSheets[sIdx];
-              break;
-            }
-          }
-        }
-        if (!sh) {
-          sh = ss.insertSheet(cleanTabName);
-        } else {
-          sh.clearContents();
-        }
-        sh.appendRow(["ID", "Product Name", "Category (Brand _Part Type)", "Price D", "Yuan ¥", "USD+", "Sales $", "Company / Supplier", "Shipment", "Origin", "Date Added"]);
-        sh.getRange(1, 1, 1, 11).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-        sh.setFrozenRows(1);
-
-        var rowsToAdd = _dedupeProductRows(bySheet[catName]);
-        if (rowsToAdd && rowsToAdd.length > 0) {
-          var numCatCols = rowsToAdd[0].length;
-          sh.getRange(2, 1, rowsToAdd.length, numCatCols).setValues(rowsToAdd);
-        }
-      }
-
-      // Photos Tab Backup
-      if (payload.photos && payload.photos.length > 0) {
-        var photoSheet = ss.getSheetByName("Photos");
-        if (!photoSheet) {
-          photoSheet = ss.insertSheet("Photos");
-        } else {
-          photoSheet.clearContents();
-        }
-        photoSheet.appendRow(["Photo Name", "Image URL / Link", "Description", "Brand / Category", "Date Added"]);
-        photoSheet.getRange(1, 1, 1, 5).setFontWeight("bold").setBackground("#0b1324").setFontColor("#34d399");
-        photoSheet.setFrozenRows(1);
-        var photoRows = payload.photos.map(function(ph) {
-          return [ph.name || '', ph.url || '', ph.description || '', ph.brand || ph.category || '', ph.createdAt || ''];
-        });
-        if (photoRows.length > 0) {
-          photoSheet.getRange(2, 1, photoRows.length, 5).setValues(photoRows);
-        }
-      }
-
-      // Compatible LCDs Tab Backup
-      if (payload.compat && payload.compat.length > 0) {
-        var compatSheet = ss.getSheetByName("Compatible LCDs");
-        if (!compatSheet) {
-          compatSheet = ss.insertSheet("Compatible LCDs");
-        } else {
-          compatSheet.clearContents();
-        }
-        compatSheet.appendRow(["Main Model (LCD)", "Compatible Models (Fits)", "Notes"]);
-        compatSheet.getRange(1, 1, 1, 3).setFontWeight("bold").setBackground("#0b1324").setFontColor("#f59e0b");
-        compatSheet.setFrozenRows(1);
-        var compatRows = payload.compat.map(function(c) {
-          return [c.lcd || '', c.fits || '', c.note || ''];
-        });
-        if (compatRows.length > 0) {
-          compatSheet.getRange(2, 1, compatRows.length, 3).setValues(compatRows);
-        }
-      }
-
-      // 4. REGISTERED COMPANIES Tab Backup (Guarantees REGISTERED COMPANIES tab is created in NAJI HASSAN Sheet)
-      var compSheet = ss.getSheetByName("REGISTERED COMPANIES") || ss.getSheetByName("Companies") || ss.getSheetByName("Shirkadaha");
-      if (!compSheet) {
-        compSheet = ss.insertSheet("REGISTERED COMPANIES");
-      } else {
-        compSheet.clearContents();
-      }
-      compSheet.appendRow(["Company Name", "Phone No", "WhatsApp", "Location", "Category / Specialty", "Contact Person", "Status", "Notes", "Date Registered"]);
-      compSheet.getRange(1, 1, 1, 9).setFontWeight("bold").setBackground("#0b1324").setFontColor("#38bdf8");
-      compSheet.setFrozenRows(1);
-      if (payload.companies && payload.companies.length > 0) {
-        var compRows = payload.companies.map(function(c) {
-          return [
-            c.name || '',
-            c.phoneNo || c.phone || '',
-            c.whatsappNo || c.whatsapp || '',
-            c.location || '',
-            c.category || 'All LCD Screens',
-            c.contactPerson || '',
-            c.status || 'active',
-            c.note || '',
-            c.createdAt || ''
-          ];
-        });
-        if (compRows.length > 0) {
-          compSheet.getRange(2, 1, compRows.length, 9).setValues(compRows);
-        }
-      }
-
-      return ContentService.createTextOutput(JSON.stringify({
-        success: true,
-        categoriesCount: Object.keys(bySheet).length,
-        productsCount: partsList.length,
-        message: "Successfully backed up " + partsList.length + " products into " + Object.keys(bySheet).length + " category spreadsheet tabs + Photos & Compatibility!"
-      })).setMimeType(ContentService.MimeType.JSON);
-    }
-
-    return ContentService.createTextOutput(JSON.stringify({
-      success: true,
-      message: "Action " + (action || 'none') + " processed successfully."
-    })).setMimeType(ContentService.MimeType.JSON);
-
-  } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({
-      success: false,
-      error: err.toString()
-    })).setMimeType(ContentService.MimeType.JSON);
-  } finally {
-    if (hasLock) {
-      try {
-        SpreadsheetApp.flush();
-        lock.releaseLock();
-      } catch (le) {}
-    }
-  }
-}`;
-  }
+function calculatePricing(d: number, expense: number = 0) {
+  const costUsd = d > 0 ? Number(((d / 3.67) + expense).toFixed(2)) : Number(expense.toFixed(2));
+  const yuan = d > 0 ? Number(((d / 3.67) * 7.23).toFixed(1)) : 0;
+  return { costUsd, yuan };
 }

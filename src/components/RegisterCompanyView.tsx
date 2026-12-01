@@ -31,7 +31,10 @@ import {
   Cloud,
   CloudUpload,
   Database,
-  Table
+  Table,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -46,6 +49,7 @@ interface RegisterCompanyViewProps {
   onAddCompany: (company: Omit<RegisteredCompany, 'id'>) => void;
   onUpdateCompany: (id: string, updated: Partial<RegisteredCompany>) => void;
   onDeleteCompany: (id: string) => void;
+  onRestoreCompany?: (id: string) => void;
   onSelectCompanyForCatalog?: (companyName: string) => void;
   onClearAllCompanies?: () => void;
   onAssignCompanyToParts?: (companyName: string, partIds: string[]) => void;
@@ -62,6 +66,7 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
   onAddCompany,
   onUpdateCompany,
   onDeleteCompany,
+  onRestoreCompany,
   onSelectCompanyForCatalog,
   onClearAllCompanies,
   onAssignCompanyToParts
@@ -72,13 +77,15 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
   const [copiedWhatsAppId, setCopiedWhatsAppId] = useState<string | null>(null);
   const [isSyncingSheet, setIsSyncingSheet] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
 
   // Sync to Google Spreadsheet tab "REGISTERED COMPANIES"
   const handleSyncToGoogleSpreadsheet = async () => {
     sound.playTick();
     const config = GoogleSheetsService.getSavedConfig();
     if (!config.sheetUrl) {
-      alert("No Google Sheet connected yet. Please click 'Google Sheets DB' in the top bar to connect your Google Web App or Spreadsheet URL.");
+      sound.playWrong();
+      setSyncMessage("No Google Sheet connected yet. Please click 'Google Sheets DB' in the top bar to connect your Google Web App or Spreadsheet URL.");
       return;
     }
     setIsSyncingSheet(true);
@@ -87,13 +94,15 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
       const res = await GoogleSheetsService.syncAllCompaniesToGoogleSheet(config.sheetUrl, companies);
       if (res.success) {
         sound.playVictory();
-        setSyncMessage(`☁️ Successfully synced ${companies.length} companies to Google Spreadsheet tab "REGISTERED COMPANIES"!`);
+        setSyncMessage(`Successfully synced ${companies.length} companies to Google Spreadsheet tab "REGISTERED COMPANIES"!`);
         setTimeout(() => setSyncMessage(null), 6000);
       } else {
-        alert(res.message);
+        sound.playWrong();
+        setSyncMessage(res.message);
       }
     } catch (e: any) {
-      alert(e.message || 'Failed to sync with Google Sheet');
+      sound.playWrong();
+      setSyncMessage(e.message || 'Failed to sync with Google Sheet');
     } finally {
       setIsSyncingSheet(false);
     }
@@ -126,6 +135,12 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
   const [showQuickAddInView, setShowQuickAddInView] = useState(false);
   const [quickAddCategoryFilter, setQuickAddCategoryFilter] = useState('ALL');
   const [quickAddSelectedIds, setQuickAddSelectedIds] = useState<Set<string>>(new Set());
+  const [companyProdSelectedIds, setCompanyProdSelectedIds] = useState<Set<string>>(new Set());
+  const [companyProdSelectionFilter, setCompanyProdSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
+  const [companyProdMinPrice, setCompanyProdMinPrice] = useState('');
+  const [companyProdMaxPrice, setCompanyProdMaxPrice] = useState('');
+  const [companyProdSortField, setCompanyProdSortField] = useState<'default' | 'name' | 'd' | 'usd' | 'qty' | 'date'>('default');
+  const [companyProdSortDir, setCompanyProdSortDir] = useState<'asc' | 'desc'>('asc');
 
   // Add Form State
   const [addName, setAddName] = useState('');
@@ -239,9 +254,19 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
     return parts.filter(p => p.cat.toUpperCase().includes('LCD') || p.cat.toUpperCase().includes('OLED')).length;
   }, [parts]);
 
-  // Filtered companies
+  const activeCompanies = useMemo(() => companies.filter(c => c.status !== 'archived'), [companies]);
+  const archivedCompanies = useMemo(() => companies.filter(c => c.status === 'archived'), [companies]);
+
+  // Filtered companies (archived hidden from default views unless ARCHIVED pill selected)
   const filteredCompanies = useMemo(() => {
     return companies.filter(c => {
+      const isArchived = c.status === 'archived';
+      if (selectedCategoryFilter === 'ARCHIVED') {
+        if (!isArchived) return false;
+      } else if (isArchived) {
+        return false;
+      }
+
       const q = searchTerm.trim().toLowerCase();
       const matchesSearch = !q || 
         c.name.toLowerCase().includes(q) ||
@@ -252,7 +277,9 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
         (c.contactPerson && c.contactPerson.toLowerCase().includes(q)) ||
         (c.category && c.category.toLowerCase().includes(q));
 
-      const matchesCategory = selectedCategoryFilter === 'ALL' || 
+      const matchesCategory =
+        selectedCategoryFilter === 'ALL' ||
+        selectedCategoryFilter === 'ARCHIVED' ||
         (selectedCategoryFilter === 'LCD' && (c.category?.toUpperCase().includes('LCD') || c.category?.toUpperCase().includes('SCREEN'))) ||
         c.category === selectedCategoryFilter;
 
@@ -328,7 +355,7 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
     setEditCategory(comp.category || 'All LCD Screens (Multi-Brand)');
     setEditCustomCategory('');
     setEditContactPerson(comp.contactPerson || '');
-    setEditStatus(comp.status || 'active');
+    setEditStatus(comp.status === 'archived' ? 'active' : (comp.status || 'active'));
   };
 
   // Edit submit
@@ -455,9 +482,12 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
     return Array.from(set).sort().reverse();
   }, [rawCompanyProducts]);
 
-  // Filtered company products based on search & dropdowns
+  // Filtered company products based on search, dropdowns, selection, price, & sort
   const filteredCompanyProducts = useMemo(() => {
-    return rawCompanyProducts.filter(p => {
+    const minVal = companyProdMinPrice.trim() === '' ? null : parseFloat(companyProdMinPrice);
+    const maxVal = companyProdMaxPrice.trim() === '' ? null : parseFloat(companyProdMaxPrice);
+
+    let list = rawCompanyProducts.filter(p => {
       const q = productSearch.trim().toLowerCase();
       const brand = p.brand || detectBrand(p.name, p.cat);
       const model = p.model || extractPhoneModel(p.name);
@@ -473,10 +503,61 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
       const matchesModel = modelFilter === 'ALL' || model === modelFilter;
       const matchesPartType = partTypeFilter === 'ALL' || p.cat === partTypeFilter;
       const matchesDate = purchaseDateFilter === 'ALL' || (p.purchaseDate && p.purchaseDate === purchaseDateFilter);
+      const matchesSelection =
+        companyProdSelectionFilter === 'all' ||
+        (companyProdSelectionFilter === 'selected' && companyProdSelectedIds.has(p.id)) ||
+        (companyProdSelectionFilter === 'unselected' && !companyProdSelectedIds.has(p.id));
+      const matchesMin = minVal === null || isNaN(minVal) || p.d >= minVal;
+      const matchesMax = maxVal === null || isNaN(maxVal) || p.d <= maxVal;
 
-      return matchesSearch && matchesBrand && matchesModel && matchesPartType && matchesDate;
+      return matchesSearch && matchesBrand && matchesModel && matchesPartType && matchesDate && matchesSelection && matchesMin && matchesMax;
     });
-  }, [rawCompanyProducts, productSearch, brandFilter, modelFilter, partTypeFilter, purchaseDateFilter]);
+
+    if (companyProdSortField !== 'default') {
+      list = [...list].sort((a, b) => {
+        const dir = companyProdSortDir === 'asc' ? 1 : -1;
+        switch (companyProdSortField) {
+          case 'name':
+            return a.name.localeCompare(b.name) * dir;
+          case 'd':
+            return (a.d - b.d) * dir;
+          case 'usd':
+            return (a.usd - b.usd) * dir;
+          case 'qty':
+            return ((a.quantity || 1) - (b.quantity || 1)) * dir;
+          case 'date':
+            return (a.purchaseDate || '2026-11-01').localeCompare(b.purchaseDate || '2026-11-01') * dir;
+          default:
+            return 0;
+        }
+      });
+    }
+
+    return list;
+  }, [
+    rawCompanyProducts,
+    productSearch,
+    brandFilter,
+    modelFilter,
+    partTypeFilter,
+    purchaseDateFilter,
+    companyProdSelectionFilter,
+    companyProdSelectedIds,
+    companyProdMinPrice,
+    companyProdMaxPrice,
+    companyProdSortField,
+    companyProdSortDir
+  ]);
+
+  const toggleCompanyProdSort = (field: 'name' | 'd' | 'usd' | 'qty' | 'date') => {
+    sound.playTick();
+    if (companyProdSortField === field) {
+      setCompanyProdSortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setCompanyProdSortField(field);
+      setCompanyProdSortDir('asc');
+    }
+  };
 
   // Totals for filtered products
   const companyProductsTotalQuantity = useMemo(() => {
@@ -491,7 +572,16 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
     return filteredCompanyProducts.reduce((sum, p) => sum + (p.usd * (p.quantity || 1)), 0);
   }, [filteredCompanyProducts]);
 
-  const hasActiveProductFilters = productSearch !== '' || brandFilter !== 'ALL' || modelFilter !== 'ALL' || partTypeFilter !== 'ALL' || purchaseDateFilter !== 'ALL';
+  const hasActiveProductFilters =
+    productSearch !== '' ||
+    brandFilter !== 'ALL' ||
+    modelFilter !== 'ALL' ||
+    partTypeFilter !== 'ALL' ||
+    purchaseDateFilter !== 'ALL' ||
+    companyProdSelectionFilter !== 'all' ||
+    companyProdMinPrice !== '' ||
+    companyProdMaxPrice !== '' ||
+    companyProdSortField !== 'default';
 
   const resetProductFilters = () => {
     setProductSearch('');
@@ -500,6 +590,10 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
     setPartTypeFilter('ALL');
     setPurchaseDateFilter('ALL');
     setQuickAddCategoryFilter('ALL');
+    setCompanyProdSelectionFilter('all');
+    setCompanyProdMinPrice('');
+    setCompanyProdMaxPrice('');
+    setCompanyProdSortField('default');
     sound.playTick();
   };
 
@@ -975,20 +1069,42 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
             </button>
 
             {onClearAllCompanies && companies.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  sound.playTick();
-                  if (window.confirm('Remove all registered companies? You can then add new companies with new names.')) {
-                    onClearAllCompanies();
-                  }
-                }}
-                className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 hover:text-white border border-rose-800/50 text-xs font-semibold transition-colors cursor-pointer"
-                title="Remove all registered companies"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>Remove All</span>
-              </button>
+              confirmClearAllOpen ? (
+                <div className="flex items-center gap-1.5 bg-rose-950/80 border border-rose-500/60 px-2.5 py-1.5 rounded-xl">
+                  <span className="text-[11px] font-bold text-rose-200">Clear local directory?</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.playTick();
+                      setConfirmClearAllOpen(false);
+                      onClearAllCompanies();
+                    }}
+                    className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAllOpen(false)}
+                    className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    setConfirmClearAllOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 hover:text-white border border-rose-800/50 text-xs font-semibold transition-colors cursor-pointer"
+                  title="Remove all registered companies"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Remove All</span>
+                </button>
+              )
             )}
           </div>
         </div>
@@ -1013,9 +1129,14 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
         {/* Quick Stats Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 pt-5 relative z-10">
           <div className="p-3.5 rounded-2xl bg-slate-900/80 border border-slate-800">
-            <span className="text-[11px] font-sans text-slate-400 block font-medium">Registered Companies</span>
+            <span className="text-[11px] font-sans text-slate-400 block font-medium">Active Companies</span>
             <span className="text-xl sm:text-2xl font-bold font-mono text-cyan-400 mt-0.5 block">
-              {companies.length}
+              {activeCompanies.length}
+              {archivedCompanies.length > 0 && (
+                <span className="text-xs text-slate-400 font-normal ml-1.5">
+                  ({archivedCompanies.length} archived)
+                </span>
+              )}
             </span>
           </div>
 
@@ -1066,13 +1187,14 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
           )}
         </div>
 
-        {/* Filter Pills with App Categories */}
+        {/* Filter Pills with App Categories & Archived */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
           {[
-            { id: 'ALL', label: 'All Companies' },
+            { id: 'ALL', label: `All Companies (${activeCompanies.length})` },
             { id: 'LCD', label: '📱 LCD Suppliers' },
             { id: 'Batteries & Flex Cables', label: '🔋 Batteries' },
-            { id: 'Tools & IC Chips', label: '🔧 Tools & IC' }
+            { id: 'Tools & IC Chips', label: '🔧 Tools & IC' },
+            { id: 'ARCHIVED', label: `📦 Archived (${archivedCompanies.length})` }
           ].map(tag => (
             <button
               key={tag.id}
@@ -1083,7 +1205,9 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
               }}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
                 selectedCategoryFilter === tag.id
-                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/50 shadow-sm'
+                  ? tag.id === 'ARCHIVED'
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50 shadow-sm'
+                    : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/50 shadow-sm'
                   : 'bg-slate-900/60 text-slate-400 hover:text-white border border-slate-800'
               }`}
             >
@@ -1160,7 +1284,11 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
                       </div>
                     </div>
 
-                    <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider shrink-0 bg-cyan-950/80 text-cyan-300 border border-cyan-800/80">
+                    <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider shrink-0 border ${
+                      company.status === 'archived'
+                        ? 'bg-amber-950/80 text-amber-300 border-amber-700/70'
+                        : 'bg-cyan-950/80 text-cyan-300 border-cyan-800/80'
+                    }`}>
                       {company.status || 'VERIFIED'}
                     </span>
                   </div>
@@ -1319,25 +1447,44 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => handleOpenEdit(company)}
-                      className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
-                      title="Edit Company Details"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        sound.playTick();
-                        onDeleteCompany(company.id);
-                      }}
-                      className="p-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900 text-rose-400 hover:text-rose-200 border border-rose-800/40 transition-colors cursor-pointer"
-                      title="Delete Company Record"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    {company.status === 'archived' ? (
+                      onRestoreCompany && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sound.playVictory();
+                            onRestoreCompany(company.id);
+                          }}
+                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 hover:text-white border border-emerald-700/60 text-xs font-bold transition-colors cursor-pointer"
+                          title="Restore Archived Company to Active"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Restore Active</span>
+                        </button>
+                      )
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEdit(company)}
+                          className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+                          title="Edit Company Details"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sound.playTick();
+                            onDeleteCompany(company.id);
+                          }}
+                          className="p-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900 text-rose-400 hover:text-rose-200 border border-rose-800/40 transition-colors cursor-pointer"
+                          title="Archive Company Record (Preserves Sheet History)"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1549,7 +1696,7 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
       {/* ========================================================================= */}
       {viewingCompanyProducts && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-          <div className="bg-[#0b111e] border-2 border-cyan-500/50 rounded-3xl max-w-6xl w-full p-4 sm:p-7 shadow-2xl animate-in zoom-in-95 duration-150 my-auto max-h-[94vh] flex flex-col">
+          <div className="bg-[#0b111e] border-2 border-cyan-500/50 rounded-3xl max-w-6xl w-full p-3.5 sm:p-7 shadow-2xl animate-in zoom-in-95 duration-150 my-auto max-h-[92dvh] flex flex-col">
             
             {/* Modal Header */}
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800 shrink-0">
@@ -1745,6 +1892,54 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
                   </button>
                 )}
               </div>
+
+              {/* Quick Selection & Price D Filter Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex items-center p-0.5 bg-[#070c18] border border-slate-800 rounded-xl text-xs">
+                  {([
+                    { id: 'all', label: `All (${rawCompanyProducts.length})` },
+                    { id: 'selected', label: `Selected (${companyProdSelectedIds.size})` },
+                    { id: 'unselected', label: 'Unselected' }
+                  ] as const).map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        sound.playTick();
+                        setCompanyProdSelectionFilter(opt.id);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg font-semibold transition-all cursor-pointer ${
+                        companyProdSelectionFilter === opt.id
+                          ? 'bg-cyan-500 text-slate-950 font-bold'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-[11px] font-semibold text-slate-400">Price D:</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={companyProdMinPrice}
+                    onChange={(e) => setCompanyProdMinPrice(e.target.value)}
+                    placeholder="Min D"
+                    className="w-20 bg-[#070c18] border border-slate-800 focus:border-cyan-400 rounded-xl px-2.5 py-1 text-xs font-mono text-white placeholder-slate-500 outline-none"
+                  />
+                  <span className="text-slate-500">–</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={companyProdMaxPrice}
+                    onChange={(e) => setCompanyProdMaxPrice(e.target.value)}
+                    placeholder="Max D"
+                    className="w-20 bg-[#070c18] border border-slate-800 focus:border-cyan-400 rounded-xl px-2.5 py-1 text-xs font-mono text-white placeholder-slate-500 outline-none"
+                  />
+                </div>
+              </div>
             </div>
 
             {/* Quick Add Catalog Products to This Company (Visible when toggled, searching, or when company has 0 products) */}
@@ -1869,38 +2064,100 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
             )}
 
             {/* Table of Products */}
-            <div className="flex-1 overflow-y-auto border border-slate-800 rounded-2xl bg-[#070c18] shadow-inner">
+            <div className="flex-1 overflow-auto border border-slate-800 rounded-2xl bg-[#070c18] shadow-inner">
               {filteredCompanyProducts.length === 0 ? (
                 <div className="p-10 text-center space-y-3">
                   <Package className="w-10 h-10 text-slate-600 mx-auto" />
-                  <p className="text-sm font-semibold text-white">No products assigned to {viewingCompanyProducts.name} yet</p>
+                  <p className="text-sm font-semibold text-white">No products match your filter for {viewingCompanyProducts.name}</p>
                   <p className="text-xs text-slate-400 max-w-md mx-auto">
-                    Use the search bar or category filter above to find any product you already bought from {viewingCompanyProducts.name} and click + Add.
+                    Use the search bar or filters above to view products sourced from {viewingCompanyProducts.name} or click + Add.
                   </p>
                   {hasActiveProductFilters && (
                     <button
                       type="button"
                       onClick={resetProductFilters}
-                      className="px-4 py-1.5 rounded-xl bg-slate-800 text-xs text-slate-200 font-medium"
+                      className="px-4 py-1.5 rounded-xl bg-slate-800 text-xs text-slate-200 font-medium cursor-pointer"
                     >
                       Clear Filters
                     </button>
                   )}
                 </div>
               ) : (
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="min-w-[820px] w-full text-left text-xs border-collapse">
                   <thead className="sticky top-0 z-10 bg-slate-900 border-b border-slate-800 text-slate-400 font-semibold uppercase tracking-wider text-[11px]">
                     <tr>
-                      <th className="py-3 px-3 w-10 text-center">#</th>
-                      <th className="py-3 px-3">Product Name</th>
+                      <th className="py-3 px-3 w-14">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={filteredCompanyProducts.length > 0 && filteredCompanyProducts.every(p => companyProdSelectedIds.has(p.id))}
+                            onChange={(e) => {
+                              sound.playTick();
+                              setCompanyProdSelectedIds(prev => {
+                                const next = new Set(prev);
+                                if (e.target.checked) {
+                                  filteredCompanyProducts.forEach(p => next.add(p.id));
+                                } else {
+                                  filteredCompanyProducts.forEach(p => next.delete(p.id));
+                                }
+                                return next;
+                              });
+                            }}
+                            className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                            title="Select / unselect visible rows"
+                          />
+                          <span>#</span>
+                        </div>
+                      </th>
+                      <th
+                        onClick={() => toggleCompanyProdSort('name')}
+                        className="py-3 px-3 cursor-pointer hover:text-cyan-300 select-none"
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          Product Name
+                          {companyProdSortField === 'name' ? (companyProdSortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                        </span>
+                      </th>
                       <th className="py-3 px-3">Brand</th>
                       <th className="py-3 px-3">Model</th>
                       <th className="py-3 px-3">Part Type</th>
-                      <th className="py-3 px-3 text-right">Price (D)</th>
-                      <th className="py-3 px-3 text-right">Price (USD+)</th>
+                      <th
+                        onClick={() => toggleCompanyProdSort('d')}
+                        className="py-3 px-3 text-right cursor-pointer hover:text-cyan-300 select-none"
+                      >
+                        <span className="inline-flex items-center justify-end gap-1">
+                          Price (D)
+                          {companyProdSortField === 'd' ? (companyProdSortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                        </span>
+                      </th>
+                      <th
+                        onClick={() => toggleCompanyProdSort('usd')}
+                        className="py-3 px-3 text-right cursor-pointer hover:text-cyan-300 select-none"
+                      >
+                        <span className="inline-flex items-center justify-end gap-1">
+                          Price (USD+)
+                          {companyProdSortField === 'usd' ? (companyProdSortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                        </span>
+                      </th>
                       <th className="py-3 px-3 text-center">Currency</th>
-                      <th className="py-3 px-3 text-center">Qty</th>
-                      <th className="py-3 px-3 text-center">Purchase Date</th>
+                      <th
+                        onClick={() => toggleCompanyProdSort('qty')}
+                        className="py-3 px-3 text-center cursor-pointer hover:text-cyan-300 select-none"
+                      >
+                        <span className="inline-flex items-center justify-center gap-1">
+                          Qty
+                          {companyProdSortField === 'qty' ? (companyProdSortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                        </span>
+                      </th>
+                      <th
+                        onClick={() => toggleCompanyProdSort('date')}
+                        className="py-3 px-3 text-center cursor-pointer hover:text-cyan-300 select-none"
+                      >
+                        <span className="inline-flex items-center justify-center gap-1">
+                          Purchase Date
+                          {companyProdSortField === 'date' ? (companyProdSortDir === 'asc' ? <ArrowUp className="w-3 h-3 text-cyan-400" /> : <ArrowDown className="w-3 h-3 text-cyan-400" />) : <ArrowUpDown className="w-3 h-3 opacity-40" />}
+                        </span>
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 font-mono">
@@ -1909,11 +2166,28 @@ export const RegisterCompanyView: React.FC<RegisterCompanyViewProps> = ({
                       const model = p.model || extractPhoneModel(p.name);
                       const qty = p.quantity || 1;
                       const date = p.purchaseDate || '2026-11-01';
+                      const isSel = companyProdSelectedIds.has(p.id);
 
                       return (
-                        <tr key={p.id} className="hover:bg-slate-900/60 transition-colors">
-                          <td className="py-2.5 px-3 text-center text-slate-500 font-sans text-xs">
-                            {idx + 1}
+                        <tr key={p.id} className={isSel ? 'bg-cyan-500/10 hover:bg-cyan-500/15 transition-colors' : 'hover:bg-slate-900/60 transition-colors'}>
+                          <td className="py-2.5 px-3 text-slate-500 font-sans text-xs">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={isSel}
+                                onChange={() => {
+                                  sound.playTick();
+                                  setCompanyProdSelectedIds(prev => {
+                                    const next = new Set(prev);
+                                    if (next.has(p.id)) next.delete(p.id);
+                                    else next.add(p.id);
+                                    return next;
+                                  });
+                                }}
+                                className="w-3.5 h-3.5 rounded border-slate-600 bg-slate-950 text-cyan-500 cursor-pointer"
+                              />
+                              <span>{idx + 1}</span>
+                            </div>
                           </td>
                           <td className="py-2.5 px-3 font-sans">
                             <span className="font-bold text-white block">{p.name}</span>

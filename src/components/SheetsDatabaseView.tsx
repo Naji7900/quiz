@@ -27,10 +27,19 @@ import {
   Layers,
   ArrowRight
 } from 'lucide-react';
-import { GoogleSheetsService, CompleteSuiteRestoreResult, DEFAULT_WEB_APP_URL } from '../services/googleSheetsService';
+import {
+  GoogleSheetsService,
+  CompleteSuiteRestoreResult,
+  DEFAULT_WEB_APP_URL,
+  ConnectionState,
+  PendingSyncOperation,
+  SyncLogEntry,
+  ConflictRecord
+} from '../services/googleSheetsService';
 import { SparePartItem, CompatItem, CompareItem, RegisteredCompany, PriceChangeRecord } from '../data/initialData';
 import { getNajiHassanCatalog } from '../data/najiHassanCatalog';
 import { sound } from '../services/soundService';
+import { SyncDiagnosticsPanel } from './SyncDiagnosticsPanel';
 
 interface SheetsDatabaseViewProps {
   parts: SparePartItem[];
@@ -49,6 +58,18 @@ interface SheetsDatabaseViewProps {
   onFormatDatabase: () => void;
   onRestoreCompleteSuite?: (data: CompleteSuiteRestoreResult) => void;
   lastSyncedAt: string | null;
+  connectionState?: ConnectionState;
+  lastSyncError?: string | null;
+  pendingQueue?: PendingSyncOperation[];
+  syncLogs?: SyncLogEntry[];
+  conflicts?: ConflictRecord[];
+  syncIntervalSec?: number;
+  onUpdateSyncInterval?: (sec: number) => void;
+  onRetryPendingQueue?: () => void;
+  onRemovePendingOp?: (id: string) => void;
+  onClearPendingQueue?: () => void;
+  onManualTwoWaySync?: () => void;
+  isSyncingFromSheet?: boolean;
 }
 
 export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
@@ -62,7 +83,19 @@ export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
   onResetToDefault,
   onFormatDatabase,
   onRestoreCompleteSuite,
-  lastSyncedAt
+  lastSyncedAt,
+  connectionState = 'connected',
+  lastSyncError = null,
+  pendingQueue = [],
+  syncLogs = [],
+  conflicts = [],
+  syncIntervalSec = 60,
+  onUpdateSyncInterval,
+  onRetryPendingQueue,
+  onRemovePendingOp,
+  onClearPendingQueue,
+  onManualTwoWaySync,
+  isSyncingFromSheet = false
 }) => {
   const [sheetUrl, setSheetUrl] = useState(() => {
     return GoogleSheetsService.getSavedConfig().sheetUrl || DEFAULT_WEB_APP_URL;
@@ -177,7 +210,7 @@ export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
     setIsRestoringSuite(true);
     setStatusMessage({
       type: 'success',
-      text: 'Reading all 5 sheets from your Google Sheet...'
+      text: 'Reading all sheets from your Google Spreadsheet (Catalog, Companies, Price Tracker, Photos, LCDs, Archives, Settings, Quiz)...'
     });
 
     try {
@@ -309,15 +342,29 @@ export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
       });
 
       try {
-        await GoogleSheetsService.backupAllToGoogleSheet(targetEndpoint, parts, photosList, compatList, mode, companies);
-        sound.playVictory();
-        const modeDesc = mode === 'multi_tab' 
-          ? `All ${parts.length} products have been written directly into ${categories.length} category spreadsheet tabs + Photos, Compatible LCDs & REGISTERED COMPANIES in your NAJI HASSAN Google Sheet!` 
-          : `All ${parts.length} products have been backed up directly to 'ALL PRODUCT' and 'REGISTERED COMPANIES' in your NAJI HASSAN Google Sheet!`;
-        setStatusMessage({
-          type: 'success',
-          text: `Success! ${modeDesc}`
-        });
+        const res = await GoogleSheetsService.backupAllToGoogleSheet(targetEndpoint, parts, photosList, compatList, mode, companies);
+        if (res.success) {
+          sound.playVictory();
+          const modeDesc = mode === 'multi_tab'
+            ? `All ${parts.length} products have been written directly into ${categories.length} category spreadsheet tabs + Photos, Compatible LCDs & REGISTERED COMPANIES in your NAJI HASSAN Google Sheet!`
+            : `All ${parts.length} products have been backed up directly to 'ALL PRODUCT' and 'REGISTERED COMPANIES' in your NAJI HASSAN Google Sheet!`;
+          setStatusMessage({
+            type: 'success',
+            text: `Success! ${modeDesc}`
+          });
+        } else if (res.queued) {
+          sound.playTick();
+          setStatusMessage({
+            type: 'error',
+            text: res.message || 'Backup could not reach Google Sheets right now and was queued for retry.'
+          });
+        } else {
+          sound.playWrong();
+          setStatusMessage({
+            type: 'error',
+            text: res.message || 'Backup to Google Sheets failed.'
+          });
+        }
       } catch (err) {
         sound.playWrong();
         setStatusMessage({
@@ -569,6 +616,23 @@ export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
           </div>
         )}
 
+        {/* Diagnostics, Bound Sheet ID, Proxy Health & Queue */}
+        <SyncDiagnosticsPanel
+          connectionState={connectionState}
+          lastSyncedAt={lastSyncedAt}
+          lastSyncError={lastSyncError}
+          pendingQueue={pendingQueue}
+          syncLogs={syncLogs}
+          conflicts={conflicts}
+          syncIntervalSec={syncIntervalSec}
+          isSyncingFromSheet={isSyncingFromSheet}
+          onUpdateSyncInterval={onUpdateSyncInterval}
+          onRetryPendingQueue={onRetryPendingQueue}
+          onRemovePendingOp={onRemovePendingOp}
+          onClearPendingQueue={onClearPendingQueue}
+          onManualTwoWaySync={onManualTwoWaySync}
+        />
+
         {/* Tab Navigation */}
         <div className="flex items-center gap-2 border-b border-slate-800 pb-3 overflow-x-auto">
           {[
@@ -819,11 +883,11 @@ export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
                         Google Spreadsheet Tab: "REGISTERED COMPANIES"
                       </span>
                       <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 font-mono text-[10px] font-bold border border-cyan-500/40 uppercase">
-                        Tab 4 of NAJI HASSAN
+                        Sheet 02 of NAJI HASSAN
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Your Google Sheet currently has 3 tabs: <span className="text-slate-300 font-mono font-semibold">ALL PRODUCT</span>, <span className="text-slate-300 font-mono font-semibold">Photos</span>, and <span className="text-slate-300 font-mono font-semibold">Compatible LCDs</span>. Create or sync the 4th tab: <span className="text-cyan-300 font-mono font-bold">REGISTERED COMPANIES</span> ({companies.length} suppliers).
+                      Master sheets include <span className="text-slate-300 font-mono font-semibold">ALL PRODUCT</span>, <span className="text-slate-300 font-mono font-semibold">REGISTERED COMPANIES</span>, <span className="text-slate-300 font-mono font-semibold">Price Tracker</span>, <span className="text-slate-300 font-mono font-semibold">Photos</span>, <span className="text-slate-300 font-mono font-semibold">Compatible LCDs</span>, &amp; <span className="text-slate-300 font-mono font-semibold">ARCHIVED PRODUCTS</span> ({companies.length} suppliers).
                     </p>
                   </div>
                 </div>
@@ -1239,7 +1303,7 @@ export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
                   Data Dictionary & Restore Engine
                 </span>
                 <span className="text-xs text-slate-400 font-mono">
-                  All 5 Sheets · 100% Non-Destructive
+                  10+ Suite Tabs · 100% Non-Destructive
                 </span>
               </div>
               <h3 className="text-xl sm:text-2xl font-bold text-white flex items-center gap-2">
@@ -1376,14 +1440,14 @@ export const SheetsDatabaseView: React.FC<SheetsDatabaseViewProps> = ({
             )}
           </div>
 
-          {/* 2. Comprehensive Data Dictionary (README for All 5 Sheets) */}
+          {/* 2. Comprehensive Data Dictionary */}
           <div className="space-y-4">
             <div className="flex items-center justify-between pb-1 border-b border-slate-800">
               <h4 className="text-sm font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-2">
                 <Layers className="w-4 h-4 text-cyan-400" />
                 <span>Complete Data Dictionary & Google Sheets Schema</span>
               </h4>
-              <span className="text-xs text-slate-400 font-mono">5 Dedicated Sheets</span>
+              <span className="text-xs text-slate-400 font-mono">10+ Structured Suite Tabs</span>
             </div>
 
             {/* Sheet 1: ALL PRODUCT */}

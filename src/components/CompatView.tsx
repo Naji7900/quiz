@@ -49,6 +49,7 @@ export const CompatView: React.FC<CompatViewProps> = ({
   const [lcdName, setLcdName] = useState('');
   const [fitsModels, setFitsModels] = useState('');
   const [note, setNote] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Interactive Quick Compatibility Tester State
   const [testModel, setTestModel] = useState('');
@@ -84,9 +85,11 @@ export const CompatView: React.FC<CompatViewProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!lcdName.trim() || !fitsModels.trim()) {
-      alert('Please enter both LCD name and compatible models.');
+      setFormError('Please enter both LCD name and compatible models.');
+      sound.playWrong();
       return;
     }
+    setFormError(null);
 
     sound.playVictory();
 
@@ -171,7 +174,7 @@ export const CompatView: React.FC<CompatViewProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {/* View Mode Switcher (List vs Grid) */}
             <div className="flex items-center p-1 bg-slate-900 rounded-xl border border-slate-700/80">
               <button
@@ -342,6 +345,13 @@ export const CompatView: React.FC<CompatViewProps> = ({
               <X className="w-5 h-5" />
             </button>
           </div>
+
+          {formError && (
+            <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/50 text-rose-200 text-xs font-semibold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{formError}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>

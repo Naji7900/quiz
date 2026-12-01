@@ -34,7 +34,15 @@ import {
   ArrowRight,
   Building2,
   Plane,
-  Ship
+  Ship,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  LayoutGrid,
+  Table as TableIcon,
+  Globe,
+  Archive,
+  ArchiveRestore
 } from 'lucide-react';
 import { 
   SparePartItem, 
@@ -49,10 +57,18 @@ import {
   getNextSequentialDxId,
   detectOriginFromCompany
 } from '../data/initialData';
+import {
+  analyzeProfitLoss,
+  computeProfitLossCounts,
+  ProfitLossFilter
+} from '../utils/profitLoss';
+import { BulkAddPartsModal, BulkSaveRowResult, BulkCommittedEntry } from './BulkAddPartsModal';
 import { sound } from '../services/soundService';
 
 interface ProListViewProps {
   parts: SparePartItem[];
+  archivedParts?: SparePartItem[];
+  onRestoreArchivedPart?: (id: string) => void;
   compatList: CompatItem[];
   priceChanges?: PriceChangeRecord[];
   companies?: RegisteredCompany[];
@@ -64,6 +80,7 @@ interface ProListViewProps {
   onRegisterNewCompany?: (companyName: string) => void;
   onDeleteCompanyName?: (companyName: string) => void;
   onBulkAssignCompany?: (companyName: string, partIds: string[]) => void;
+  onBulkUpdateParts?: (partIds: string[], updates: { origin?: 'Dubai' | 'China'; shippingMethod?: 'air' | 'sea'; companyName?: string }) => void;
   onAddPart: (part: SparePartItem | (Omit<SparePartItem, 'id'> & { id?: string })) => void;
   onUpdatePart?: (id: string, updatedFields: Partial<SparePartItem>) => void;
   onDeletePart?: (id: string) => void;
@@ -85,10 +102,20 @@ interface ProListViewProps {
   onOpenFormatAllModal?: () => void;
   onBackupCompleteSuite?: () => void;
   isBackingUpSuite?: boolean;
+  onSaveBulkRowToSheet?: (args: {
+    item: SparePartItem;
+    intent: 'add' | 'update';
+    existingPart: SparePartItem | null;
+    requestId: string;
+  }) => Promise<BulkSaveRowResult>;
+  onCommitBulkResults?: (entries: BulkCommittedEntry[]) => void;
+  onRefreshAfterBulkSync?: () => Promise<void>;
 }
 
 export const ProListView: React.FC<ProListViewProps> = ({
   parts,
+  archivedParts = [],
+  onRestoreArchivedPart,
   compatList,
   priceChanges = [],
   companies = [],
@@ -100,6 +127,7 @@ export const ProListView: React.FC<ProListViewProps> = ({
   onRegisterNewCompany,
   onDeleteCompanyName,
   onBulkAssignCompany,
+  onBulkUpdateParts,
   onAddPart,
   onUpdatePart,
   onDeletePart,
@@ -120,15 +148,34 @@ export const ProListView: React.FC<ProListViewProps> = ({
   airCargoRate = 0.65,
   onUpdateAirCargoRate,
   seaCargoRate = 0.2,
-  onUpdateSeaCargoRate
+  onUpdateSeaCargoRate,
+  onSaveBulkRowToSheet,
+  onCommitBulkResults,
+  onRefreshAfterBulkSync
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [tableSearchTerm, setTableSearchTerm] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showBulkAddModal, setShowBulkAddModal] = useState(false);
   const [showFormulaBar, setShowFormulaBar] = useState(false);
   const [showAllCatalog, setShowAllCatalog] = useState(false);
+  const [showArchivedDrawer, setShowArchivedDrawer] = useState(false);
   const [recentlyAddedPart, setRecentlyAddedPart] = useState<SparePartItem | null>(null);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState('__all__');
+  const [selectedOriginFilter, setSelectedOriginFilter] = useState<'__all__' | 'Dubai' | 'China'>('__all__');
+  const [selectedCargoFilter, setSelectedCargoFilter] = useState<'__all__' | 'air' | 'sea'>('__all__');
+  const [profitLossFilter, setProfitLossFilter] = useState<ProfitLossFilter>('all');
+  const [selectionFilter, setSelectionFilter] = useState<'all' | 'selected' | 'unselected'>('all');
+  const [sortField, setSortField] = useState<'default' | 'name' | 'cat' | 'd' | 'yuan' | 'usd' | 'salesPrice' | 'profitLoss'>('default');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [priceMinFilter, setPriceMinFilter] = useState('');
+  const [priceMaxFilter, setPriceMaxFilter] = useState('');
+  const [mobileViewMode, setMobileViewMode] = useState<'cards' | 'table'>('cards');
+
+  // Quick inline Origin / Cargo / Company updater state
+  const [quickOrigin, setQuickOrigin] = useState<'' | 'Dubai' | 'China'>('');
+  const [quickCargo, setQuickCargo] = useState<'' | 'air' | 'sea'>('');
+  const [quickCompany, setQuickCompany] = useState<string>('');
 
   // Manual Yuan-to-USD Exchange Rate state (Requirement 1)
   const currentYuanRate = yuanRate && !isNaN(yuanRate) && yuanRate > 0 ? yuanRate : 7.23;
@@ -275,7 +322,9 @@ export const ProListView: React.FC<ProListViewProps> = ({
       set.add(cleaned);
     };
     PRESET_COMPANY_NAMES.forEach(addIfAllowed);
-    registeredCompanyPool.forEach(rc => addIfAllowed(rc.name));
+    registeredCompanyPool
+      .filter(rc => rc.status !== 'archived')
+      .forEach(rc => addIfAllowed(rc.name));
     parts.forEach(p => addIfAllowed(p.companyName));
     return Array.from(set).sort();
   }, [parts, registeredCompanyPool, deletedCompanyNames]);
@@ -337,16 +386,31 @@ export const ProListView: React.FC<ProListViewProps> = ({
     onSetCompanyFilter?.(comp);
   };
 
-  // Real-time instant search filter across all parts with category and company filter
-  const filteredParts = useMemo(() => {
+  // Live global Profit & Loss counts across all catalog products
+  const profitLossCounts = useMemo(() => computeProfitLossCounts(parts), [parts]);
+
+  // Base filtered parts before selected/unselected toggle (keeps selection counts accurate)
+  const baseFilteredParts = useMemo(() => {
     let result = [...parts];
 
+    if (profitLossFilter !== 'all') {
+      result = result.filter(p => analyzeProfitLoss(p).status === profitLossFilter);
+    }
+
     if (activeCompanyFilter && activeCompanyFilter !== '__all__') {
-      result = result.filter(p => p.companyName?.toLowerCase() === activeCompanyFilter.toLowerCase());
+      result = result.filter(p => (p.companyName || '').trim().toLowerCase() === activeCompanyFilter.toLowerCase());
     }
 
     if (selectedCategoryFilter !== '__all__') {
       result = result.filter(p => p.cat.toLowerCase() === selectedCategoryFilter.toLowerCase());
+    }
+
+    if (selectedOriginFilter !== '__all__') {
+      result = result.filter(p => (p.origin || 'Dubai') === selectedOriginFilter);
+    }
+
+    if (selectedCargoFilter !== '__all__') {
+      result = result.filter(p => (p.shippingMethod || 'air') === selectedCargoFilter);
     }
 
     if (searchTerm.trim()) {
@@ -354,7 +418,8 @@ export const ProListView: React.FC<ProListViewProps> = ({
       result = result.filter(p => 
         p.name.toLowerCase().includes(q) || 
         p.cat.toLowerCase().includes(q) ||
-        (p.companyName && p.companyName.toLowerCase().includes(q))
+        (p.companyName && p.companyName.toLowerCase().includes(q)) ||
+        (p.origin && p.origin.toLowerCase().includes(q))
       );
     }
 
@@ -364,12 +429,139 @@ export const ProListView: React.FC<ProListViewProps> = ({
         p.name.toLowerCase().includes(q2) ||
         p.id.toLowerCase().includes(q2) ||
         p.cat.toLowerCase().includes(q2) ||
-        (p.companyName && p.companyName.toLowerCase().includes(q2))
+        (p.companyName && p.companyName.toLowerCase().includes(q2)) ||
+        (p.origin && p.origin.toLowerCase().includes(q2))
       );
     }
 
+    const minP = parseFloat(priceMinFilter);
+    if (!isNaN(minP)) {
+      result = result.filter(p => (p.d || 0) >= minP);
+    }
+    const maxP = parseFloat(priceMaxFilter);
+    if (!isNaN(maxP)) {
+      result = result.filter(p => (p.d || 0) <= maxP);
+    }
+
     return result;
-  }, [parts, searchTerm, tableSearchTerm, selectedCategoryFilter, activeCompanyFilter]);
+  }, [
+    parts,
+    profitLossFilter,
+    searchTerm,
+    tableSearchTerm,
+    selectedCategoryFilter,
+    activeCompanyFilter,
+    selectedOriginFilter,
+    selectedCargoFilter,
+    priceMinFilter,
+    priceMaxFilter
+  ]);
+
+  const selectionCounts = useMemo(() => {
+    let selected = 0;
+    baseFilteredParts.forEach(p => {
+      if (selectedPartIds.has(p.id)) selected += 1;
+    });
+    return {
+      all: baseFilteredParts.length,
+      selected,
+      unselected: baseFilteredParts.length - selected
+    };
+  }, [baseFilteredParts, selectedPartIds]);
+
+  // Apply Selected / Unselected filter + Column Sorting (Product Name, Category, Prices, Profit/Loss)
+  const filteredParts = useMemo(() => {
+    let result = baseFilteredParts;
+
+    if (selectionFilter === 'selected') {
+      result = result.filter(p => selectedPartIds.has(p.id));
+    } else if (selectionFilter === 'unselected') {
+      result = result.filter(p => !selectedPartIds.has(p.id));
+    }
+
+    if (sortField !== 'default') {
+      const dir = sortDir === 'asc' ? 1 : -1;
+      result = [...result].sort((a, b) => {
+        if (sortField === 'name') {
+          return a.name.localeCompare(b.name) * dir;
+        }
+        if (sortField === 'cat') {
+          return a.cat.localeCompare(b.cat) * dir;
+        }
+        if (sortField === 'd') {
+          return ((a.d || 0) - (b.d || 0)) * dir;
+        }
+        if (sortField === 'yuan') {
+          const ay = a.yuan !== undefined ? a.yuan : (a.isCustom ? 0 : ((a.d / 3.67) * currentYuanRate));
+          const by = b.yuan !== undefined ? b.yuan : (b.isCustom ? 0 : ((b.d / 3.67) * currentYuanRate));
+          return (ay - by) * dir;
+        }
+        if (sortField === 'usd') {
+          return ((a.usd || 0) - (b.usd || 0)) * dir;
+        }
+        if (sortField === 'salesPrice') {
+          return ((a.salesPrice || 0) - (b.salesPrice || 0)) * dir;
+        }
+        if (sortField === 'profitLoss') {
+          const ap = analyzeProfitLoss(a).diff ?? (dir > 0 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY);
+          const bp = analyzeProfitLoss(b).diff ?? (dir > 0 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY);
+          return (ap - bp) * dir;
+        }
+        return 0;
+      });
+    }
+
+    return result;
+  }, [baseFilteredParts, selectionFilter, selectedPartIds, sortField, sortDir, currentYuanRate]);
+
+  const handleToggleSort = (field: 'name' | 'cat' | 'd' | 'yuan' | 'usd' | 'salesPrice' | 'profitLoss') => {
+    sound.playTick();
+    if (sortField === field) {
+      if (sortDir === 'asc') {
+        setSortDir('desc');
+      } else {
+        setSortField('default');
+        setSortDir('asc');
+      }
+    } else {
+      setSortField(field);
+      setSortDir('asc');
+    }
+  };
+
+  const renderSortIcon = (field: 'name' | 'cat' | 'd' | 'yuan' | 'usd' | 'salesPrice' | 'profitLoss') => {
+    if (sortField !== field) {
+      return <ArrowUpDown className="w-3.5 h-3.5 opacity-50 group-hover:opacity-100 shrink-0" />;
+    }
+    return sortDir === 'asc'
+      ? <ArrowUp className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+      : <ArrowDown className="w-3.5 h-3.5 text-cyan-400 shrink-0" />;
+  };
+
+  const handleApplyQuickChangeBar = () => {
+    if (!quickOrigin && !quickCargo && !quickCompany.trim()) return;
+    const targetIds = selectedPartIds.size > 0
+      ? Array.from(selectedPartIds)
+      : filteredParts.map(p => p.id);
+    if (targetIds.length === 0) return;
+
+    const updates: { origin?: 'Dubai' | 'China'; shippingMethod?: 'air' | 'sea'; companyName?: string } = {};
+    if (quickOrigin) updates.origin = quickOrigin;
+    if (quickCargo) updates.shippingMethod = quickCargo;
+    if (quickCompany.trim()) updates.companyName = quickCompany.trim();
+
+    if (onBulkUpdateParts) {
+      onBulkUpdateParts(targetIds, updates);
+    } else {
+      targetIds.forEach(id => onUpdatePart?.(id, updates));
+    }
+
+    sound.playVictory();
+    showToast(`Updated ${targetIds.length} product(s) cleanly!`);
+    setQuickOrigin('');
+    setQuickCargo('');
+    setQuickCompany('');
+  };
 
   const getDefaultCargoForMethod = (method: 'air' | 'sea') => {
     return method === 'sea' ? currentSeaRate : currentAirRate;
@@ -1147,21 +1339,21 @@ export const ProListView: React.FC<ProListViewProps> = ({
             )}
           </div>
 
-          {/* Action Buttons: Formulas, Add Part */}
-          <div className="grid grid-cols-2 gap-2.5 w-full sm:flex sm:w-auto sm:items-center shrink-0">
+          {/* Action Buttons: Formulas, Add Part, Add More */}
+          <div className="grid grid-cols-3 gap-2 w-full sm:flex sm:w-auto sm:items-center shrink-0">
             <button
               type="button"
               onClick={() => {
                 sound.playTick();
                 setShowFormulaBar(!showFormulaBar);
               }}
-              className={`px-4 py-3 rounded-2xl border text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-all ${
+              className={`px-3 sm:px-4 py-3 rounded-2xl border text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 transition-all ${
                 showFormulaBar
                   ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/60 shadow-lg shadow-cyan-950/40'
                   : 'bg-slate-900 text-slate-300 border-slate-700 hover:text-white hover:bg-slate-850'
               }`}
             >
-              <Calculator className="w-4 h-4 text-cyan-400" />
+              <Calculator className="w-4 h-4 text-cyan-400 shrink-0" />
               <span>Formulas</span>
             </button>
 
@@ -1171,57 +1363,252 @@ export const ProListView: React.FC<ProListViewProps> = ({
                 sound.playTick();
                 handleOpenAddPartModal();
               }}
-              className="px-5 py-3 rounded-2xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 active:scale-95 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 shadow-lg shadow-cyan-950/50 transition-all"
+              className="px-3 sm:px-5 py-3 rounded-2xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 active:scale-95 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 shadow-lg shadow-cyan-950/50 transition-all cursor-pointer whitespace-nowrap"
             >
-              <Plus className="w-4 h-4 stroke-[3]" />
+              <Plus className="w-4 h-4 stroke-[3] shrink-0" />
               <span>Add Part</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                sound.playTick();
+                setShowBulkAddModal(true);
+              }}
+              className="px-3 sm:px-5 py-3 rounded-2xl bg-gradient-to-r from-teal-600 to-cyan-600 hover:from-teal-500 hover:to-cyan-500 active:scale-95 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 shadow-lg shadow-teal-950/50 border border-teal-400/40 transition-all cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4 stroke-[3] shrink-0" />
+              <span>Add More</span>
             </button>
           </div>
         </div>
 
-        {/* Category Finder & Filter Bar - Makes finding any category fast and easy */}
-        <div className="pt-3 border-t border-slate-800/80 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-400 uppercase tracking-wider shrink-0 mr-1">
+        {/* Category, Origin, Cargo/Shipping & Company Filter + Quick Change Bar */}
+        <div className="pt-3 border-t border-slate-800/80 flex flex-col gap-3">
+          {/* Row 1: Quick Filters for Category, Company, Origin, Cargo */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-400 uppercase tracking-wider shrink-0">
               <Filter className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Category:</span>
+              <span>Filter &amp; Quick Change:</span>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 xl:flex xl:flex-wrap items-center gap-2 flex-1 xl:justify-end">
+              {/* Category Filter */}
+              <select
+                value={selectedCategoryFilter}
+                onChange={(e) => {
+                  sound.playTick();
+                  setSelectedCategoryFilter(e.target.value);
+                }}
+                aria-label="Filter by Category"
+                className="bg-[#070c18] border border-slate-700 hover:border-cyan-500/60 rounded-xl px-3 py-2 text-xs sm:text-sm text-cyan-300 font-semibold focus:outline-none focus:border-cyan-400 cursor-pointer min-h-[38px]"
+              >
+                <option value="__all__">All Categories ({parts.length})</option>
+                {categories.map(cat => {
+                  const count = parts.filter(p => p.cat === cat).length;
+                  return (
+                    <option key={cat} value={cat}>
+                      {cat} ({count})
+                    </option>
+                  );
+                })}
+              </select>
+
+              {/* Origin Filter */}
+              <select
+                value={selectedOriginFilter}
+                onChange={(e) => {
+                  sound.playTick();
+                  setSelectedOriginFilter(e.target.value as '__all__' | 'Dubai' | 'China');
+                }}
+                aria-label="Filter by Origin"
+                className="bg-[#070c18] border border-slate-700 hover:border-cyan-500/60 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-200 font-semibold focus:outline-none focus:border-cyan-400 cursor-pointer min-h-[38px]"
+              >
+                <option value="__all__">All Origins</option>
+                <option value="Dubai">🇦🇪 Dubai</option>
+                <option value="China">🇨🇳 China</option>
+              </select>
+
+              {/* Cargo / Shipping Filter */}
+              <select
+                value={selectedCargoFilter}
+                onChange={(e) => {
+                  sound.playTick();
+                  setSelectedCargoFilter(e.target.value as '__all__' | 'air' | 'sea');
+                }}
+                aria-label="Filter by Cargo / Shipping"
+                className="bg-[#070c18] border border-slate-700 hover:border-cyan-500/60 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-200 font-semibold focus:outline-none focus:border-cyan-400 cursor-pointer min-h-[38px]"
+              >
+                <option value="__all__">All Cargo / Shipping</option>
+                <option value="air">✈️ By Air</option>
+                <option value="sea">🚢 By Sea</option>
+              </select>
+
+              {/* Company Filter */}
+              <select
+                value={activeCompanyFilter}
+                onChange={(e) => handleSetCompanyFilter(e.target.value)}
+                aria-label="Filter by Company"
+                className="bg-[#070c18] border border-slate-700 hover:border-cyan-500/60 rounded-xl px-3 py-2 text-xs sm:text-sm text-slate-200 font-semibold focus:outline-none focus:border-cyan-400 cursor-pointer min-h-[38px]"
+              >
+                <option value="__all__">All Companies</option>
+                {availableCompanies.map(comp => (
+                  <option key={comp} value={comp}>
+                    🏢 {comp}
+                  </option>
+                ))}
+              </select>
+
+              {/* Loss Products / Profit & Loss Filter + Total Loss Count */}
+              <div className="flex items-center gap-1.5 sm:col-span-2 md:col-span-4 xl:col-auto">
+                <select
+                  value={profitLossFilter}
+                  onChange={(e) => {
+                    sound.playTick();
+                    const nextVal = e.target.value as ProfitLossFilter;
+                    setProfitLossFilter(nextVal);
+                    if (nextVal !== 'all') {
+                      setSelectedCategoryFilter('__all__');
+                      setSelectedOriginFilter('__all__');
+                      setSelectedCargoFilter('__all__');
+                      setInternalCompanyFilter('__all__');
+                      onClearCompanyFilter?.();
+                    }
+                  }}
+                  aria-label="Loss Products Filter"
+                  className={`flex-1 xl:flex-initial bg-[#070c18] border rounded-xl px-3 py-2 text-xs sm:text-sm font-semibold focus:outline-none cursor-pointer min-h-[38px] ${
+                    profitLossFilter === 'loss'
+                      ? 'border-rose-500/50 text-rose-300 focus:border-rose-400'
+                      : 'border-slate-700 hover:border-cyan-500/60 text-slate-200 focus:border-cyan-400'
+                  }`}
+                >
+                  <option value="all">All Products ({profitLossCounts.all})</option>
+                  <option value="loss">Loss Products ({profitLossCounts.loss})</option>
+                  <option value="profit">Profitable Products ({profitLossCounts.profit})</option>
+                  <option value="breakeven">Break Even ({profitLossCounts.breakeven})</option>
+                  <option value="incomplete">Incomplete Price Data ({profitLossCounts.incomplete})</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    if (profitLossFilter === 'loss') {
+                      setProfitLossFilter('all');
+                    } else {
+                      setProfitLossFilter('loss');
+                      setSelectedCategoryFilter('__all__');
+                      setSelectedOriginFilter('__all__');
+                      setSelectedCargoFilter('__all__');
+                      setInternalCompanyFilter('__all__');
+                      onClearCompanyFilter?.();
+                    }
+                  }}
+                  title="Show all Loss Products across all categories, companies, and origins"
+                  className={`px-2.5 py-2 rounded-xl border text-xs font-mono font-bold whitespace-nowrap transition-colors cursor-pointer min-h-[38px] flex items-center gap-1.5 shrink-0 ${
+                    profitLossFilter === 'loss'
+                      ? 'bg-rose-500/20 border-rose-500/50 text-rose-200'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300 hover:bg-rose-500/15'
+                  }`}
+                >
+                  <TrendingDown className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  <span>Loss: {profitLossCounts.loss}</span>
+                </button>
+              </div>
+
+              {(selectedCategoryFilter !== '__all__' || selectedOriginFilter !== '__all__' || selectedCargoFilter !== '__all__' || activeCompanyFilter !== '__all__' || profitLossFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.playTick();
+                    setSelectedCategoryFilter('__all__');
+                    setSelectedOriginFilter('__all__');
+                    setSelectedCargoFilter('__all__');
+                    setProfitLossFilter('all');
+                    handleSetCompanyFilter('__all__');
+                  }}
+                  className="text-xs font-semibold text-slate-300 hover:text-white px-3 py-2 bg-slate-800 hover:bg-slate-700 rounded-xl cursor-pointer min-h-[38px] whitespace-nowrap"
+                >
+                  Reset Filters
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* Full Category Dropdown Picker */}
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="text-xs text-slate-500 hidden sm:inline">Select:</span>
-            <select
-              value={selectedCategoryFilter}
-              onChange={(e) => {
-                sound.playTick();
-                setSelectedCategoryFilter(e.target.value);
-              }}
-              className="bg-[#070c18] border border-slate-700 hover:border-cyan-500/60 rounded-xl px-3 py-1.5 text-xs sm:text-sm text-cyan-300 font-semibold focus:outline-none focus:border-cyan-400 cursor-pointer max-w-full"
-            >
-              <option value="__all__">All Categories ({parts.length})</option>
-              {categories.map(cat => {
-                const count = parts.filter(p => p.cat === cat).length;
-                return (
-                  <option key={cat} value={cat}>
-                    {cat} ({count})
+          {/* Row 2: Quick & Easy Inline Change for Origin, Cargo/Shipping, and Company */}
+          <div className="bg-[#070c18] border border-cyan-800/40 rounded-2xl p-2.5 sm:p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 text-xs text-cyan-300 font-semibold shrink-0">
+              <ArrowRightLeft className="w-4 h-4 text-cyan-400 shrink-0" />
+              <span>
+                Quick Change ({selectedPartIds.size > 0 ? `${selectedPartIds.size} Selected` : `${filteredParts.length} Listed`}):
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 lg:flex lg:flex-wrap items-center gap-2 flex-1 lg:justify-end">
+              {/* Quick Change Origin */}
+              <select
+                value={quickOrigin}
+                onChange={(e) => {
+                  sound.playTick();
+                  setQuickOrigin(e.target.value as '' | 'Dubai' | 'China');
+                }}
+                aria-label="Quick Change Origin"
+                className="bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-xl px-2.5 py-2 text-xs text-white font-semibold outline-none cursor-pointer min-h-[38px]"
+              >
+                <option value="">Origin: Keep Current</option>
+                <option value="Dubai">🇦🇪 Set Origin: Dubai</option>
+                <option value="China">🇨🇳 Set Origin: China</option>
+              </select>
+
+              {/* Quick Change Cargo / Shipping */}
+              <select
+                value={quickCargo}
+                onChange={(e) => {
+                  sound.playTick();
+                  setQuickCargo(e.target.value as '' | 'air' | 'sea');
+                }}
+                aria-label="Quick Change Cargo / Shipping"
+                className="bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-xl px-2.5 py-2 text-xs text-white font-semibold outline-none cursor-pointer min-h-[38px]"
+              >
+                <option value="">Cargo: Keep Current</option>
+                <option value="air">✈️ Set Cargo: By Air (+${currentAirRate.toFixed(2)})</option>
+                <option value="sea">🚢 Set Cargo: By Sea (+${currentSeaRate.toFixed(2)})</option>
+              </select>
+
+              {/* Quick Change Company */}
+              <select
+                value={quickCompany}
+                onChange={(e) => {
+                  sound.playTick();
+                  const nextComp = e.target.value;
+                  setQuickCompany(nextComp);
+                  if (nextComp) {
+                    const detected = detectOriginFromCompany(registeredCompanyPool, nextComp);
+                    if (detected) setQuickOrigin(detected);
+                  }
+                }}
+                aria-label="Quick Change Company"
+                className="bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-xl px-2.5 py-2 text-xs text-white font-semibold outline-none cursor-pointer min-h-[38px]"
+              >
+                <option value="">Company: Keep Current</option>
+                {availableCompanies.map(comp => (
+                  <option key={comp} value={comp}>
+                    🏢 Set Company: {comp}
                   </option>
-                );
-              })}
-            </select>
-            {selectedCategoryFilter !== '__all__' && (
+                ))}
+              </select>
+
               <button
                 type="button"
-                onClick={() => {
-                  sound.playTick();
-                  setSelectedCategoryFilter('__all__');
-                }}
-                className="text-xs text-slate-400 hover:text-white px-2 py-1 bg-slate-800 rounded-lg"
+                disabled={(!quickOrigin && !quickCargo && !quickCompany.trim()) || (selectedPartIds.size === 0 && filteredParts.length === 0)}
+                onClick={handleApplyQuickChangeBar}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer min-h-[38px] whitespace-nowrap shadow-sm"
               >
-                Reset
+                <Check className="w-3.5 h-3.5" />
+                <span>
+                  Apply Change ({selectedPartIds.size > 0 ? `${selectedPartIds.size} Selected` : `${filteredParts.length} Listed`})
+                </span>
               </button>
-            )}
+            </div>
           </div>
         </div>
 
@@ -1492,8 +1879,16 @@ export const ProListView: React.FC<ProListViewProps> = ({
                     </div>
 
                     <div className="divide-y divide-slate-800/60 max-h-80 overflow-y-auto pr-1">
-                      {group.items.map((item) => (
-                        <div key={item.id} className="py-3 flex items-start justify-between text-xs sm:text-sm gap-3 group">
+                      {group.items.map((item) => {
+                        const pl = analyzeProfitLoss(item);
+                        const isLoss = pl.status === 'loss';
+                        return (
+                        <div
+                          key={item.id}
+                          className={`py-3 px-2 flex items-start justify-between text-xs sm:text-sm gap-3 group rounded-lg transition-colors ${
+                            isLoss ? 'border-l-2 border-l-rose-500/60 bg-rose-950/10' : ''
+                          }`}
+                        >
                           <div className="flex-1">
                             <span className="text-white font-semibold leading-snug block">{item.name}</span>
                             <div className="flex items-center gap-1.5 flex-wrap mt-1">
@@ -1512,6 +1907,11 @@ export const ProListView: React.FC<ProListViewProps> = ({
                               }`}>
                                 {item.shippingMethod === 'sea' ? 'By Sea' : 'By Air'}
                               </span>
+                              {isLoss && (
+                                <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300">
+                                  LOSS {pl.formattedDiff}
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-2 mt-1.5">
                               <button
@@ -1552,7 +1952,8 @@ export const ProListView: React.FC<ProListViewProps> = ({
                             </span>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -1630,7 +2031,7 @@ export const ProListView: React.FC<ProListViewProps> = ({
       )}
 
       {/* QUICK ACTIONS HUB DIV - PRICE INCREASE, PRICE DECREASE & ADD NEW PRODUCT (Directly connected to Price Tracker) */}
-      {!isProfileMode && !searchTerm.trim() && !showAllCatalog && selectedCategoryFilter === '__all__' && (!activeCompanyFilter || activeCompanyFilter === '__all__') && parts.length > 0 && (
+      {!isProfileMode && !searchTerm.trim() && !showAllCatalog && selectedCategoryFilter === '__all__' && (!activeCompanyFilter || activeCompanyFilter === '__all__') && profitLossFilter === 'all' && parts.length > 0 && (
         <div className="space-y-5 animate-in fade-in duration-150">
           {/* Catalog Search & Browse Box */}
           <div className="bg-[#0b111e] border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl text-center space-y-4">
@@ -1664,8 +2065,8 @@ export const ProListView: React.FC<ProListViewProps> = ({
         </div>
       )}
 
-      {/* FULL-PAGE CATALOG BROWSER TABLE (Active when user types in search, picks a category/company, or chooses to browse all) */}
-      {!isProfileMode && (searchTerm.trim() !== '' || showAllCatalog || selectedCategoryFilter !== '__all__' || (activeCompanyFilter && activeCompanyFilter !== '__all__')) && (
+      {/* FULL-PAGE CATALOG BROWSER TABLE (Active when user types in search, picks a category/company/profit-loss filter, or chooses to browse all) */}
+      {!isProfileMode && (searchTerm.trim() !== '' || showAllCatalog || selectedCategoryFilter !== '__all__' || (activeCompanyFilter && activeCompanyFilter !== '__all__') || profitLossFilter !== 'all') && (
         <div className="space-y-4 w-full animate-in fade-in duration-150">
 
           {/* Quick Price Tracker & New Product Link Bar */}
@@ -1804,118 +2205,337 @@ export const ProListView: React.FC<ProListViewProps> = ({
 
           {/* Full Page Width Product Table */}
           <div className="bg-[#0b111e] border border-slate-800 rounded-3xl overflow-hidden shadow-2xl w-full">
-            <div className="p-4 sm:p-5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-slate-300">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-bold text-white font-mono text-base">{filteredParts.length}</span>
-                <span className="font-medium text-slate-300">items found</span>
-                {selectedCategoryFilter !== '__all__' && (
-                  <span className="text-xs px-2 py-0.5 rounded-lg bg-cyan-950/80 border border-cyan-700/60 text-cyan-300 font-semibold">
-                    {selectedCategoryFilter}
-                  </span>
-                )}
-                {searchTerm && (
-                  <span className="text-xs text-cyan-400 font-medium ml-1">
-                    matching "{searchTerm}"
-                  </span>
-                )}
+            <div className="p-3.5 sm:p-5 border-b border-slate-800 space-y-3 text-xs sm:text-sm text-slate-300">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-white font-mono text-base tabular-nums">{filteredParts.length}</span>
+                  <span className="font-medium text-slate-300">items found</span>
+                  {selectedCategoryFilter !== '__all__' && (
+                    <span className="text-xs px-2 py-0.5 rounded-lg bg-cyan-950/80 border border-cyan-700/60 text-cyan-300 font-semibold">
+                      {selectedCategoryFilter}
+                    </span>
+                  )}
+                  {profitLossFilter !== 'all' && (
+                    <span className={`text-xs px-2 py-0.5 rounded-lg border font-semibold ${
+                      profitLossFilter === 'loss'
+                        ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                        : profitLossFilter === 'profit'
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}>
+                      {profitLossFilter === 'loss'
+                        ? `Loss Products (${profitLossCounts.loss})`
+                        : profitLossFilter === 'profit'
+                        ? `Profitable (${profitLossCounts.profit})`
+                        : profitLossFilter === 'breakeven'
+                        ? `Break Even (${profitLossCounts.breakeven})`
+                        : `Incomplete Price Data (${profitLossCounts.incomplete})`}
+                    </span>
+                  )}
+                  {searchTerm && (
+                    <span className="text-xs text-cyan-400 font-medium ml-1">
+                      matching "{searchTerm}"
+                    </span>
+                  )}
+                </div>
+
+                {/* Inline Table Search Box */}
+                <div className="relative flex-1 min-w-[200px] lg:max-w-md">
+                  <Search className="w-4 h-4 text-cyan-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={tableSearchTerm}
+                    onChange={(e) => setTableSearchTerm(e.target.value)}
+                    placeholder="Filter by product name, ID, category, or company..."
+                    className="w-full bg-[#070c18] border border-slate-700 focus:border-cyan-400 rounded-xl pl-9 pr-8 py-2 text-xs sm:text-sm text-white placeholder-slate-400 outline-none transition-colors min-h-[38px]"
+                  />
+                  {tableSearchTerm && (
+                    <button
+                      type="button"
+                      onClick={() => setTableSearchTerm('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                      title="Clear table search"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap shrink-0">
+                  {filteredParts.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.playTick();
+                          toggleSelectAll();
+                        }}
+                        className="text-xs font-semibold text-slate-200 hover:text-white px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 hover:border-cyan-500/60 flex items-center gap-1.5 transition-colors cursor-pointer min-h-[36px]"
+                      >
+                        <CheckSquare className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>
+                          {selectedPartIds.size === filteredParts.length ? 'Unselect All' : `Select All (${filteredParts.length})`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenBulkCompany(selectedPartIds.size > 0 ? 'selected' : 'filtered')}
+                        className="text-xs font-bold text-cyan-200 hover:text-white px-3.5 py-1.5 rounded-xl bg-cyan-600/25 hover:bg-cyan-600/45 border border-cyan-500/60 flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm min-h-[36px]"
+                      >
+                        <Building2 className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>
+                          {selectedPartIds.size > 0
+                            ? `Give Company (${selectedPartIds.size})`
+                            : `Give Company (${filteredParts.length})`}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                  {searchTerm && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchTerm('')}
+                      className="text-xs font-semibold text-slate-400 hover:text-white px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 transition-colors cursor-pointer min-h-[36px]"
+                    >
+                      Clear Search
+                    </button>
+                  )}
+                  {showAllCatalog && !searchTerm && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllCatalog(false)}
+                      className="text-xs font-semibold text-slate-400 hover:text-white px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 flex items-center gap-1.5 transition-colors cursor-pointer min-h-[36px]"
+                    >
+                      <span>Hide Catalog</span>
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {/* Inline Table Search Box */}
-              <div className="relative flex-1 min-w-[200px] max-w-md">
-                <Search className="w-4 h-4 text-cyan-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={tableSearchTerm}
-                  onChange={(e) => setTableSearchTerm(e.target.value)}
-                  placeholder="Search inside list (model, ID, company)..."
-                  className="w-full bg-[#070c18] border border-slate-700 focus:border-cyan-400 rounded-xl pl-9 pr-8 py-2 text-xs sm:text-sm text-white placeholder-slate-400 outline-none transition-colors"
-                />
-                {tableSearchTerm && (
-                  <button
-                    type="button"
-                    onClick={() => setTableSearchTerm('')}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
-                    title="Clear table search"
+              {/* Column Filter Strip: Selection (All/Selected/Unselected), Name/Price Sort, Price Range & Mobile/Tablet View Toggle */}
+              <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5">
+                {/* Selection Filter Segmented Tabs */}
+                <div className="flex items-center gap-1 p-1 bg-[#070c18] rounded-xl border border-slate-800 overflow-x-auto max-w-full">
+                  {[
+                    { id: 'all', label: `All (${selectionCounts.all})` },
+                    { id: 'selected', label: `Selected (${selectionCounts.selected})` },
+                    { id: 'unselected', label: `Unselected (${selectionCounts.unselected})` }
+                  ].map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        sound.playTick();
+                        setSelectionFilter(opt.id as 'all' | 'selected' | 'unselected');
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                        selectionFilter === opt.id
+                          ? 'bg-cyan-500 text-slate-950 font-bold'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Price D Min/Max + Sort Dropdown + Tablet/Mobile Cards-vs-Table Switch */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1.5 bg-[#070c18] border border-slate-800 rounded-xl px-2.5 py-1">
+                    <span className="text-[11px] font-semibold text-slate-400 whitespace-nowrap">Price D:</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={priceMinFilter}
+                      onChange={(e) => setPriceMinFilter(e.target.value)}
+                      placeholder="Min"
+                      aria-label="Minimum Price D"
+                      className="w-14 sm:w-16 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-1.5 py-1 text-xs font-mono text-white outline-none"
+                    />
+                    <span className="text-slate-600">-</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={priceMaxFilter}
+                      onChange={(e) => setPriceMaxFilter(e.target.value)}
+                      placeholder="Max"
+                      aria-label="Maximum Price D"
+                      className="w-14 sm:w-16 bg-slate-900 border border-slate-700 focus:border-cyan-400 rounded-lg px-1.5 py-1 text-xs font-mono text-white outline-none"
+                    />
+                  </div>
+
+                  <select
+                    value={sortField === 'default' ? 'default' : `${sortField}:${sortDir}`}
+                    onChange={(e) => {
+                      sound.playTick();
+                      const val = e.target.value;
+                      if (val === 'default') {
+                        setSortField('default');
+                        setSortDir('asc');
+                      } else {
+                        const [f, d] = val.split(':') as [typeof sortField, 'asc' | 'desc'];
+                        setSortField(f);
+                        setSortDir(d);
+                      }
+                    }}
+                    aria-label="Sort products by Name or Price"
+                    className="bg-[#070c18] border border-slate-700 focus:border-cyan-400 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 font-semibold outline-none cursor-pointer min-h-[34px]"
                   >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
+                    <option value="default">Sort: Default Order</option>
+                    <option value="name:asc">Product Name (A - Z)</option>
+                    <option value="name:desc">Product Name (Z - A)</option>
+                    <option value="cat:asc">Category (A - Z)</option>
+                    <option value="cat:desc">Category (Z - A)</option>
+                    <option value="d:asc">Price D (Low - High)</option>
+                    <option value="d:desc">Price D (High - Low)</option>
+                    <option value="yuan:asc">Yuan ¥ (Low - High)</option>
+                    <option value="yuan:desc">Yuan ¥ (High - Low)</option>
+                    <option value="usd:asc">USD+ (Low - High)</option>
+                    <option value="usd:desc">USD+ (High - Low)</option>
+                    <option value="salesPrice:asc">Sales $ (Low - High)</option>
+                    <option value="salesPrice:desc">Sales $ (High - Low)</option>
+                    <option value="profitLoss:asc">Profit / Loss (Biggest Loss First)</option>
+                    <option value="profitLoss:desc">Profit / Loss (Highest Profit First)</option>
+                  </select>
 
-              <div className="flex items-center gap-2 flex-wrap shrink-0">
-                {filteredParts.length > 0 && (
-                  <>
+                  {(selectionFilter !== 'all' || sortField !== 'default' || priceMinFilter || priceMaxFilter || tableSearchTerm || profitLossFilter !== 'all') && (
                     <button
                       type="button"
                       onClick={() => {
                         sound.playTick();
-                        toggleSelectAll();
+                        setSelectionFilter('all');
+                        setSortField('default');
+                        setSortDir('asc');
+                        setPriceMinFilter('');
+                        setPriceMaxFilter('');
+                        setTableSearchTerm('');
+                        setProfitLossFilter('all');
                       }}
-                      className="text-xs font-semibold text-slate-200 hover:text-white px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 hover:border-cyan-500/60 flex items-center gap-1.5 transition-colors cursor-pointer"
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
                     >
-                      <CheckSquare className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>
-                        {selectedPartIds.size === filteredParts.length ? 'Unselect All' : `Select All (${filteredParts.length})`}
-                      </span>
+                      Clear
+                    </button>
+                  )}
+
+                  {/* Mobile & Tablet Cards/Table Toggle */}
+                  <div className="flex lg:hidden items-center gap-1 p-1 bg-[#070c18] rounded-xl border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => { sound.playTick(); setMobileViewMode('cards'); }}
+                      className={`px-2 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                        mobileViewMode === 'cards' ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-400'
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                      <span>Cards</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleOpenBulkCompany(selectedPartIds.size > 0 ? 'selected' : 'filtered')}
-                      className="text-xs font-bold text-cyan-200 hover:text-white px-3.5 py-1.5 rounded-xl bg-cyan-600/25 hover:bg-cyan-600/45 border border-cyan-500/60 flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                      onClick={() => { sound.playTick(); setMobileViewMode('table'); }}
+                      className={`px-2 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                        mobileViewMode === 'table' ? 'bg-cyan-500 text-slate-950 font-bold' : 'text-slate-400'
+                      }`}
                     >
-                      <Building2 className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>
-                        {selectedPartIds.size > 0
-                          ? `Give Company (${selectedPartIds.size})`
-                          : `Give Company (${filteredParts.length})`}
-                      </span>
+                      <TableIcon className="w-3.5 h-3.5" />
+                      <span>Table</span>
                     </button>
-                  </>
-                )}
-                {searchTerm && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchTerm('')}
-                    className="text-xs font-semibold text-slate-400 hover:text-white px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 transition-colors cursor-pointer"
-                  >
-                    Clear Search
-                  </button>
-                )}
-                {showAllCatalog && !searchTerm && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAllCatalog(false)}
-                    className="text-xs font-semibold text-slate-400 hover:text-white px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 flex items-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    <span>Hide Catalog</span>
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  </button>
-                )}
+                  </div>
+                </div>
               </div>
             </div>
 
-            {/* Desktop Table - Order: Checkbox, #, ID / SKU, Product Name, Category, Price D, Yuan ¥, USD+, Sales $, Actions */}
-            <div className="hidden md:block overflow-x-auto max-h-[750px] rounded-2xl border border-slate-700/80 shadow-xl">
-              <table className="w-full text-left border-collapse text-sm">
+            {/* Desktop & Tablet Table View (Always shown on lg+, or when toggled to Table on mobile/tablet) */}
+            <div className={`${mobileViewMode === 'table' ? 'block' : 'hidden lg:block'} overflow-x-auto max-h-[750px] rounded-2xl border border-slate-700/80 shadow-xl`}>
+              <table className="w-full min-w-[920px] text-left border-collapse text-sm">
                 <thead className="sticky top-0 bg-[#070c18] text-slate-300 uppercase text-xs font-semibold tracking-wider z-10 border-b-2 border-slate-700">
                   <tr className="border-b border-slate-700/90">
-                    <th className="py-4 px-3 w-10 text-center border-b border-slate-700">
-                      <input 
-                        type="checkbox" 
-                        checked={filteredParts.length > 0 && selectedPartIds.size === filteredParts.length}
-                        onChange={toggleSelectAll}
-                        title="Select All Products"
-                        className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0 cursor-pointer"
-                      />
+                    <th className="py-3 px-2.5 w-20 text-center border-b border-slate-700">
+                      <div className="flex flex-col items-center gap-1">
+                        <input 
+                          type="checkbox" 
+                          checked={filteredParts.length > 0 && selectedPartIds.size === filteredParts.length}
+                          onChange={toggleSelectAll}
+                          title="Select All Products"
+                          className="rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-0 cursor-pointer"
+                        />
+                        <select
+                          value={selectionFilter}
+                          onChange={(e) => {
+                            sound.playTick();
+                            setSelectionFilter(e.target.value as 'all' | 'selected' | 'unselected');
+                          }}
+                          aria-label="Filter selected or unselected products"
+                          className="bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[10px] font-sans font-semibold text-cyan-300 normal-case cursor-pointer outline-none"
+                        >
+                          <option value="all">All</option>
+                          <option value="selected">Selected</option>
+                          <option value="unselected">Unselected</option>
+                        </select>
+                      </div>
                     </th>
                     <th className="py-4 px-3 w-12 text-center text-slate-500 font-medium border-b border-slate-700">#</th>
                     <th className="py-4 px-3.5 font-mono text-cyan-300 font-semibold border-b border-slate-700 whitespace-nowrap">ID / SKU</th>
-                    <th className="py-4 px-5 font-semibold border-b border-slate-700">Product Name</th>
-                    <th className="py-4 px-4 font-semibold border-b border-slate-700">Category (Brand _Part Type)</th>
-                    <th className="py-4 px-5 text-right font-mono text-cyan-400 font-semibold border-b border-slate-700">Price D</th>
-                    <th className="py-4 px-5 text-right font-mono text-amber-300 font-semibold border-b border-slate-700">Yuan ¥</th>
-                    <th className="py-4 px-5 text-right font-mono text-emerald-400 font-semibold border-b border-slate-700">USD+</th>
-                    <th className="py-4 px-5 text-right font-mono text-violet-400 font-semibold border-b border-slate-700">Sales $</th>
+                    <th className="py-4 px-5 font-semibold border-b border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('name')}
+                        className="group inline-flex items-center gap-1.5 hover:text-cyan-300 cursor-pointer uppercase"
+                      >
+                        <span>Product Name</span>
+                        {renderSortIcon('name')}
+                      </button>
+                    </th>
+                    <th className="py-4 px-4 font-semibold border-b border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('cat')}
+                        className="group inline-flex items-center gap-1.5 hover:text-cyan-300 cursor-pointer uppercase text-left"
+                      >
+                        <span>Category (Brand _Part Type)</span>
+                        {renderSortIcon('cat')}
+                      </button>
+                    </th>
+                    <th className="py-4 px-5 text-right font-mono text-cyan-400 font-semibold border-b border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('d')}
+                        className="group inline-flex items-center justify-end gap-1.5 hover:text-white cursor-pointer uppercase ml-auto"
+                      >
+                        <span>Price D</span>
+                        {renderSortIcon('d')}
+                      </button>
+                    </th>
+                    <th className="py-4 px-5 text-right font-mono text-amber-300 font-semibold border-b border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('yuan')}
+                        className="group inline-flex items-center justify-end gap-1.5 hover:text-white cursor-pointer uppercase ml-auto"
+                      >
+                        <span>Yuan ¥</span>
+                        {renderSortIcon('yuan')}
+                      </button>
+                    </th>
+                    <th className="py-4 px-5 text-right font-mono text-emerald-400 font-semibold border-b border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('usd')}
+                        className="group inline-flex items-center justify-end gap-1.5 hover:text-white cursor-pointer uppercase ml-auto"
+                      >
+                        <span>USD+</span>
+                        {renderSortIcon('usd')}
+                      </button>
+                    </th>
+                    <th className="py-4 px-5 text-right font-mono text-violet-400 font-semibold border-b border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort('salesPrice')}
+                        className="group inline-flex items-center justify-end gap-1.5 hover:text-white cursor-pointer uppercase ml-auto"
+                      >
+                        <span>Sales $</span>
+                        {renderSortIcon('salesPrice')}
+                      </button>
+                    </th>
                     <th className="py-4 px-5 text-center font-semibold text-slate-300 w-36 border-b border-slate-700">Actions</th>
                   </tr>
                 </thead>
@@ -1923,13 +2543,19 @@ export const ProListView: React.FC<ProListViewProps> = ({
                   {filteredParts.length === 0 ? (
                     <tr>
                       <td colSpan={10} className="py-16 text-center text-slate-400 font-normal text-base border-b border-slate-700/80">
-                        No spare parts match your search query "{searchTerm}".
+                        {searchTerm
+                          ? `No spare parts match your search query "${searchTerm}".`
+                          : profitLossFilter !== 'all'
+                          ? 'No products found in this Profit & Loss filter.'
+                          : 'No spare parts match the selected filters.'}
                       </td>
                     </tr>
                   ) : (
                     filteredParts.map((item, idx) => {
                       const isRecentlyAdded = recentlyAddedPart && (item.id === recentlyAddedPart.id || (idx === 0 && item.name === recentlyAddedPart.name));
                       const isSelected = selectedPartIds.has(item.id);
+                      const pl = analyzeProfitLoss(item);
+                      const isLoss = pl.status === 'loss';
                       return (
                       <tr 
                         key={item.id} 
@@ -1937,7 +2563,9 @@ export const ProListView: React.FC<ProListViewProps> = ({
                           isSelected
                             ? 'bg-cyan-950/30 ring-1 ring-cyan-500/40'
                             : isRecentlyAdded 
-                            ? 'bg-emerald-950/40 hover:bg-emerald-900/50 border-l-4 border-l-emerald-400' 
+                            ? 'bg-emerald-950/40 hover:bg-emerald-900/50 border-l-4 border-l-emerald-400'
+                            : isLoss
+                            ? 'border-l-4 border-l-rose-500/55 bg-rose-950/10 hover:bg-rose-950/20'
                             : 'hover:bg-slate-800/60'
                         }`}
                         onClick={() => {
@@ -1981,6 +2609,12 @@ export const ProListView: React.FC<ProListViewProps> = ({
                             {item.isCustom && !isRecentlyAdded && (
                               <span className="text-[10px] font-semibold text-indigo-300 bg-indigo-500/20 px-2 py-0.5 rounded-lg border border-indigo-500/30">
                                 CUSTOM
+                              </span>
+                            )}
+                            {isLoss && (
+                              <span className="text-[10px] font-mono font-bold text-rose-300 bg-rose-500/10 px-2 py-0.5 rounded-md border border-rose-500/30 inline-flex items-center gap-1">
+                                <span>LOSS</span>
+                                <span>{pl.formattedDiff}</span>
                               </span>
                             )}
                           </div>
@@ -2033,8 +2667,25 @@ export const ProListView: React.FC<ProListViewProps> = ({
                         <td className="py-3.5 px-5 text-right font-mono text-emerald-400 font-bold text-base tabular-nums border-b border-slate-700/80">
                           ${formatNum(item.usd)}
                         </td>
-                        <td className="py-3.5 px-5 text-right font-mono text-violet-300 font-bold text-base tabular-nums border-b border-slate-700/80">
-                          ${formatNum(item.salesPrice)}
+                        <td className="py-3.5 px-5 text-right font-mono font-bold text-base tabular-nums border-b border-slate-700/80">
+                          <div className="flex flex-col items-end gap-1">
+                            <span className={isLoss ? 'text-rose-300' : 'text-violet-300'}>
+                              ${formatNum(item.salesPrice)}
+                            </span>
+                            {isLoss ? (
+                              <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300 whitespace-nowrap">
+                                LOSS {pl.formattedDiff}
+                              </span>
+                            ) : pl.status === 'profit' ? (
+                              <span className="text-[10px] font-mono font-semibold text-emerald-400/90 whitespace-nowrap">
+                                {pl.formattedDiff}
+                              </span>
+                            ) : pl.status === 'incomplete' ? (
+                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/25 text-amber-300 whitespace-nowrap">
+                                INCOMPLETE
+                              </span>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="py-3.5 px-5 text-center border-b border-slate-700/80" onClick={(e) => e.stopPropagation()}>
                           <div className="flex items-center justify-center gap-1.5">
@@ -2074,16 +2725,20 @@ export const ProListView: React.FC<ProListViewProps> = ({
               </table>
             </div>
 
-            {/* Mobile Cards View (Optimized for Small Screens & Touch) */}
-            <div className="md:hidden divide-y divide-slate-800/70 max-h-[750px] overflow-y-auto rounded-2xl border border-slate-800 bg-[#070c18]/80">
+            {/* Mobile & Tablet Cards View (Optimized for Phones & Portrait Tablets) */}
+            <div className={`${mobileViewMode === 'cards' ? 'grid lg:hidden' : 'hidden'} grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:gap-3 md:p-3 max-h-[750px] overflow-y-auto rounded-2xl border border-slate-800 bg-[#070c18]/80`}>
               {filteredParts.length === 0 ? (
-                <div className="py-12 text-center text-slate-400 font-normal">
-                  No spare parts found matching "{searchTerm}".
+                <div className="md:col-span-2 py-12 text-center text-slate-400 font-normal">
+                  {searchTerm || tableSearchTerm
+                    ? `No spare parts found matching "${searchTerm || tableSearchTerm}".`
+                    : 'No products found in the selected filter.'}
                 </div>
               ) : (
                 filteredParts.map((item, idx) => {
                   const isRecentlyAdded = recentlyAddedPart && (item.id === recentlyAddedPart.id || (idx === 0 && item.name === recentlyAddedPart.name));
                   const isSelected = selectedPartIds.has(item.id);
+                  const pl = analyzeProfitLoss(item);
+                  const isLoss = pl.status === 'loss';
                   return (
                   <div
                     key={item.id}
@@ -2091,12 +2746,14 @@ export const ProListView: React.FC<ProListViewProps> = ({
                       sound.playTick();
                       setSearchTerm(item.name);
                     }}
-                    className={`p-4 transition-colors active:bg-slate-800 ${
+                    className={`p-4 md:rounded-2xl md:border transition-colors active:bg-slate-800 ${
                       isSelected
-                        ? 'bg-cyan-950/30 ring-1 ring-cyan-500/40'
+                        ? 'bg-cyan-950/30 ring-1 ring-cyan-500/40 md:border-cyan-500/40'
                         : isRecentlyAdded
-                        ? 'bg-emerald-950/30 border-l-4 border-l-emerald-400'
-                        : 'hover:bg-slate-850/60'
+                        ? 'bg-emerald-950/30 ring-1 ring-emerald-400/60 md:border-emerald-500/40'
+                        : isLoss
+                        ? 'border-l-4 border-l-rose-500/55 md:border-rose-500/35 bg-rose-950/10 hover:bg-rose-950/15'
+                        : 'md:border-slate-800/80 md:bg-[#090e1a]/70 hover:bg-slate-850/60'
                     }`}
                   >
                     {/* Top Meta Bar: Index, Unique ID, Cargo Shipment, Origin */}
@@ -2106,6 +2763,11 @@ export const ProListView: React.FC<ProListViewProps> = ({
                         <span className="font-mono font-bold text-cyan-300 bg-cyan-950/90 border border-cyan-700/60 px-2 py-0.5 rounded text-[11px] tracking-wide shadow-sm">
                           {item.id}
                         </span>
+                        {isLoss && (
+                          <span className="font-mono font-bold text-rose-300 bg-rose-500/10 border border-rose-500/30 px-2 py-0.5 rounded text-[11px]">
+                            LOSS {pl.formattedDiff}
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-1">
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
@@ -2177,9 +2839,24 @@ export const ProListView: React.FC<ProListViewProps> = ({
                         <span className="text-[10px] text-slate-400 font-sans font-normal block">USD+</span>
                         <span className="text-emerald-400 font-bold text-sm">${formatNum(item.usd)}</span>
                       </div>
-                      <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800 shadow-inner">
+                      <div className={`p-2.5 rounded-xl bg-slate-950/90 border shadow-inner ${
+                        isLoss ? 'border-rose-500/35' : 'border-slate-800'
+                      }`}>
                         <span className="text-[10px] text-slate-400 font-sans font-normal block">Sales $</span>
-                        <span className="text-violet-300 font-bold text-sm">${formatNum(item.salesPrice)}</span>
+                        <div className="flex items-center justify-between gap-1 flex-wrap">
+                          <span className={`font-bold text-sm ${isLoss ? 'text-rose-300' : 'text-violet-300'}`}>
+                            ${formatNum(item.salesPrice)}
+                          </span>
+                          {isLoss ? (
+                            <span className="text-[10px] font-mono font-bold text-rose-300 bg-rose-500/10 border border-rose-500/30 px-1.5 py-0.5 rounded">
+                              LOSS {pl.formattedDiff}
+                            </span>
+                          ) : pl.status === 'profit' ? (
+                            <span className="text-[10px] font-mono text-emerald-400">{pl.formattedDiff}</span>
+                          ) : pl.status === 'incomplete' ? (
+                            <span className="text-[9px] font-mono text-amber-300">INCOMPLETE</span>
+                          ) : null}
+                        </div>
                       </div>
                     </div>
 
@@ -2227,6 +2904,88 @@ export const ProListView: React.FC<ProListViewProps> = ({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Archived Products Drawer (Restore Safely from ARCHIVED PRODUCTS) */}
+      {archivedParts.length > 0 && (
+        <div className="bg-[#0b111e] border border-amber-500/30 rounded-3xl overflow-hidden shadow-xl">
+          <button
+            type="button"
+            onClick={() => {
+              sound.playTick();
+              setShowArchivedDrawer(prev => !prev);
+            }}
+            className="w-full px-5 py-4 flex items-center justify-between gap-3 hover:bg-slate-900/60 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400">
+                <Archive className="w-5 h-5" />
+              </div>
+              <div className="text-left">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm sm:text-base font-bold text-white">Archived Products</h3>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-mono text-xs font-bold border border-amber-500/40">
+                    {archivedParts.length}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400">
+                  Safely stored in Google Sheet tab "ARCHIVED PRODUCTS" — restore any item to active catalog with 1 click.
+                </p>
+              </div>
+            </div>
+            {showArchivedDrawer ? (
+              <ChevronUp className="w-5 h-5 text-slate-400 shrink-0" />
+            ) : (
+              <ChevronDown className="w-5 h-5 text-slate-400 shrink-0" />
+            )}
+          </button>
+
+          {showArchivedDrawer && (
+            <div className="border-t border-slate-800 p-4 sm:p-5 space-y-2.5 max-h-96 overflow-y-auto bg-[#070c18]/70">
+              {archivedParts.map((item) => (
+                <div
+                  key={item.id}
+                  className="p-3 rounded-2xl bg-slate-900/80 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">
+                        {item.id}
+                      </span>
+                      <span className="font-semibold text-sm text-white truncate">{item.name}</span>
+                      <span className="text-[11px] text-slate-400 bg-slate-950 px-2 py-0.5 rounded border border-slate-800">
+                        {item.cat}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 text-xs font-mono text-slate-400 flex-wrap">
+                      <span className="text-cyan-300 font-bold">{formatNum(item.d)} D</span>
+                      <span className="text-emerald-400">${formatNum(item.usd)} USD+</span>
+                      {item.companyName && <span className="text-indigo-300">{item.companyName}</span>}
+                      <span>{item.shippingMethod === 'sea' ? 'By Sea' : 'By Air'}</span>
+                      <span>{item.origin || 'Dubai'}</span>
+                      {item.archivedAt && (
+                        <span className="text-slate-500">Archived: {item.archivedAt.slice(0, 10)}</span>
+                      )}
+                    </div>
+                  </div>
+                  {onRestoreArchivedPart && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playVictory();
+                        onRestoreArchivedPart(item.id);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 transition-all cursor-pointer shadow-md"
+                    >
+                      <ArchiveRestore className="w-4 h-4" />
+                      <span>Restore to Catalog</span>
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -3336,6 +4095,27 @@ export const ProListView: React.FC<ProListViewProps> = ({
                 </div>
               </div>
 
+              {/* Live Profit / Loss Status Preview */}
+              {(() => {
+                const livePl = analyzeProfitLoss({ usd: editUsd, salesPrice: editSalesPrice });
+                return (
+                  <div className={`px-3.5 py-2 rounded-xl border text-xs font-mono flex items-center justify-between gap-2 ${
+                    livePl.status === 'loss'
+                      ? 'bg-rose-500/10 border-rose-500/35 text-rose-300'
+                      : livePl.status === 'profit'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : livePl.status === 'breakeven'
+                      ? 'bg-slate-900 border-slate-700 text-slate-300'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                  }`}>
+                    <span className="font-sans font-semibold">Profit / Loss Status (Sales − USD+):</span>
+                    <span className="font-bold">
+                      {livePl.label} {livePl.diff !== null ? livePl.formattedDiff : ''}
+                    </span>
+                  </div>
+                );
+              })()}
+
               {/* Expense Option */}
               <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs space-y-2">
                 <div className="flex items-center justify-between gap-2">
@@ -3509,18 +4289,18 @@ export const ProListView: React.FC<ProListViewProps> = ({
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
+      {/* Archive Confirmation Modal */}
       {(deletingPart || isBulkDeleteOpen) && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-[#0b111e] border-2 border-rose-500/50 rounded-3xl max-w-md w-full p-6 shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="bg-[#0b111e] border-2 border-amber-500/50 rounded-3xl max-w-md w-full p-6 shadow-2xl animate-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between pb-4 border-b border-slate-800 mb-4">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-500/40 flex items-center justify-center text-rose-400">
-                  <Trash2 className="w-5 h-5" />
+                <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400">
+                  <Archive className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-lg font-bold text-white">Delete Product</h3>
-                  <p className="text-xs text-rose-400/90 font-medium">Permanent removal</p>
+                  <h3 className="text-lg font-bold text-white">Archive Product</h3>
+                  <p className="text-xs text-amber-400/90 font-medium">Move safely to ARCHIVED PRODUCTS</p>
                 </div>
               </div>
               <button
@@ -3539,17 +4319,17 @@ export const ProListView: React.FC<ProListViewProps> = ({
               <p className="text-sm text-slate-300 leading-relaxed">
                 {isBulkDeleteOpen ? (
                   <>
-                    Are you sure you want to delete <strong className="text-rose-400 font-bold">{selectedPartIds.size} selected products</strong>?
+                    Move <strong className="text-amber-400 font-bold">{selectedPartIds.size} selected products</strong> to the Archive?
                   </>
                 ) : (
                   <>
-                    Are you sure you want to delete <strong className="text-white font-bold">"{deletingPart?.name}"</strong> ({deletingPart?.cat})?
+                    Move <strong className="text-white font-bold">"{deletingPart?.name}"</strong> ({deletingPart?.cat}) to the Archive?
                   </>
                 )}
               </p>
               
-              <div className="p-3 rounded-xl bg-rose-950/30 border border-rose-900/50 text-xs text-rose-300">
-                ⚠️ This item will be permanently removed from your catalog table, local database, and Quiz practice pool.
+              <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-800/50 text-xs text-amber-200">
+                📦 Items are never permanently destroyed — they move to your <strong>ARCHIVED PRODUCTS</strong> sheet and can be restored anytime from the Archived Products drawer.
               </div>
 
               <div className="pt-2 flex justify-end gap-2">
@@ -3566,10 +4346,10 @@ export const ProListView: React.FC<ProListViewProps> = ({
                 <button
                   type="button"
                   onClick={isBulkDeleteOpen ? handleConfirmBulkDelete : handleConfirmDelete}
-                  className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow-lg shadow-rose-950/50 cursor-pointer transition-all flex items-center gap-1.5"
+                  className="px-6 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow-lg shadow-amber-950/50 cursor-pointer transition-all flex items-center gap-1.5"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>{isBulkDeleteOpen ? `Delete ${selectedPartIds.size} Products` : 'Yes, Delete'}</span>
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>{isBulkDeleteOpen ? `Archive ${selectedPartIds.size} Products` : 'Move to Archive'}</span>
                 </button>
               </div>
             </div>
@@ -3814,6 +4594,44 @@ export const ProListView: React.FC<ProListViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Bulk Product Entry (+ Add More) Modal */}
+      <BulkAddPartsModal
+        isOpen={showBulkAddModal}
+        onClose={() => setShowBulkAddModal(false)}
+        parts={parts}
+        archivedParts={archivedParts}
+        categories={categories}
+        availableCompanies={availableCompanies}
+        registeredCompanies={registeredCompanyPool}
+        yuanRate={currentYuanRate}
+        airCargoRate={currentAirRate}
+        seaCargoRate={currentSeaRate}
+        onSaveBulkRowToSheet={
+          onSaveBulkRowToSheet ||
+          (async () => ({
+            success: false,
+            action: 'added',
+            message: 'Bulk Google Sheets handler is not connected.'
+          }))
+        }
+        onCommitBulkResults={(entries) => {
+          onCommitBulkResults?.(entries);
+          if (entries.length > 0) {
+            setRecentlyAddedPart(entries[0].item);
+          }
+        }}
+        onRefreshAfterBulkSync={onRefreshAfterBulkSync}
+        onViewSavedProducts={() => {
+          setSelectedCategoryFilter('__all__');
+          setSelectedOriginFilter('__all__');
+          setSelectedCargoFilter('__all__');
+          setProfitLossFilter('all');
+          setSearchTerm('');
+          setTableSearchTerm('');
+          setShowAllCatalog(true);
+        }}
+      />
 
     </div>
   );
