@@ -45,6 +45,7 @@ import { QuizHistoryRecord, QuizProgressRecord } from '../services/googleSheetsS
 import { extractPhoneModel } from '../utils/productUtils';
 import {
   QuizMode,
+  QuizPriceKind,
   PricePracticeTarget,
   QuestionItem,
   PhasedQuizSession,
@@ -56,7 +57,19 @@ import {
   savePhasedSessionLocal,
   loadPhasedSessionLocal,
   serializePhasedSessionToProgressRecord,
-  deserializeProgressRecordToPhasedSession
+  deserializeProgressRecordToPhasedSession,
+  parsePositivePrice,
+  fmtQuizPrice,
+  fmtQuizYuan,
+  hasValidYuanPrice,
+  getValidPriceKindsForPart,
+  getPartTargetPriceLabel,
+  getPartBreakdownStr,
+  getAvailableQuizPoolCount,
+  buildQuizQuestionPool,
+  generateMcqOptionsForQuestion,
+  generateTrueFalseDataForQuestion,
+  evaluateTypedQuizAnswer
 } from '../utils/quizPhaseEngine';
 import {
   StudyPreviewScreen,
@@ -265,31 +278,31 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
   // Live available question pool count & phase preview breakdown for Setup Step 4
   const availablePoolCount = useMemo(() => {
-    if (specialChallenge === 'compat') return compatList.length;
-    if (specialChallenge === 'pricetracker') {
-      const baseList = (priceChanges && priceChanges.length > 0) ? priceChanges : parts.slice(0, 30);
-      if (priceChanges && priceChanges.length > 0 && priceTrackerQuizFilter !== 'all') {
-        return priceChanges.filter(c => c.type === priceTrackerQuizFilter).length;
-      }
-      return baseList.length;
-    }
-    if (specialChallenge === 'series') {
-      const models = selectedSeriesModel && selectedSeriesModel !== '__all__'
-        ? [selectedSeriesModel]
-        : availablePhoneModels;
-      return models.reduce((sum, m) => sum + (phoneModelsMap[m]?.length || 0), 0);
-    }
-    if (mode === 'changes') {
-      const names = new Set(parts.map(p => p.name));
-      return changesList.filter(c => (/LCD/i.test(c.cat) || /LCD/i.test(c.name)) && names.has(c.name)).length;
-    }
-    if (selMode === 'custom') return customPickedIds.size;
-    if (selectedCats.length > 0) return parts.filter(p => selectedCats.includes(p.cat)).length;
-    return parts.length;
+    return getAvailableQuizPoolCount({
+      specialChallenge,
+      mode,
+      pricePracticeTarget,
+      parts,
+      compatList,
+      changesList,
+      priceChanges,
+      priceTrackerQuizFilter,
+      selectedSeriesModel,
+      availablePhoneModels,
+      phoneModelsMap,
+      selMode,
+      selectedCats,
+      customPickedIds,
+      sortOrder,
+      startRank,
+      questionCount,
+      shuffleOrder
+    });
   }, [
     specialChallenge,
     mode,
-    compatList.length,
+    pricePracticeTarget,
+    compatList,
     priceChanges,
     priceTrackerQuizFilter,
     parts,
@@ -299,7 +312,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
     changesList,
     selMode,
     customPickedIds,
-    selectedCats
+    selectedCats,
+    sortOrder,
+    startRank,
+    questionCount,
+    shuffleOrder
   ]);
 
   const effectivePhaseSize: number | 'all' = useMemo(() => {
@@ -509,7 +526,25 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
   const handlePracticeSinglePart = (part: SparePartItem) => {
     sound.playVictory();
-    const targetKind: 'D' | 'costUsd' | 'salesPrice' = pricePracticeTarget === 'all' ? 'D' : (pricePracticeTarget as any);
+    let targetKind: QuizPriceKind = 'D';
+    if (pricePracticeTarget === 'yuan') {
+      if (hasValidYuanPrice(part)) {
+        targetKind = 'yuan';
+      } else {
+        const valid = getValidPriceKindsForPart(part);
+        targetKind = valid[0] || 'D';
+      }
+    } else if (pricePracticeTarget === 'costUsd') {
+      targetKind = 'costUsd';
+    } else if (pricePracticeTarget === 'salesPrice') {
+      targetKind = 'salesPrice';
+    } else if (pricePracticeTarget === 'all') {
+      const valid = getValidPriceKindsForPart(part);
+      targetKind = valid.length > 0 ? valid[Math.floor(Math.random() * valid.length)] : 'D';
+    } else {
+      targetKind = 'D';
+    }
+
     const q: QuestionItem = {
       id: `q-single-${part.id}`,
       title: part.name,
@@ -546,26 +581,13 @@ export const QuizView: React.FC<QuizViewProps> = ({
     setFeedback(null);
   };
 
-  const fmt = (num: number) => {
-    const r = Math.round(num * 10) / 10;
-    return r === 0 && num !== 0 ? num.toFixed(2) : r.toFixed(1);
-  };
+  const fmt = fmtQuizPrice;
+  const fmtYuan = fmtQuizYuan;
 
-  const getTargetPrice = (item: SparePartItem, target: 'D' | 'costUsd' | 'salesPrice' | 'yuan' | 'allThree'): string => {
-    if (target === 'D') return `${fmt(item.d)} D`;
-    if (target === 'costUsd') return `$${fmt(item.usd)}`;
-    if (target === 'yuan') {
-      const yuanVal = typeof item.yuan === 'number' && !isNaN(item.yuan) ? item.yuan : Number(((item.d / 3.67) * 7.23).toFixed(1));
-      return `¥${fmt(yuanVal)}`;
-    }
-    if (target === 'allThree') return `${fmt(item.d)} D · $${fmt(item.usd)} · $${fmt(item.salesPrice)}`;
-    return `$${fmt(item.salesPrice)}`;
-  };
+  const getTargetPrice = (item: SparePartItem, target: QuizPriceKind | 'allThree'): string =>
+    getPartTargetPriceLabel(item, target);
 
-  const getBreakdown = (item: SparePartItem): string => {
-    const yuanVal = typeof item.yuan === 'number' && !isNaN(item.yuan) ? item.yuan : (item.isCustom ? 0 : Number(((item.d / 3.67) * 7.23).toFixed(1)));
-    return `Price D: ${fmt(item.d)} D · USD+: $${fmt(item.usd)} · Yuan: ¥${fmt(yuanVal)} · Sales $: $${fmt(item.salesPrice)}`;
-  };
+  const getBreakdown = (item: SparePartItem): string => getPartBreakdownStr(item);
 
   const handleScoreIncrease = () => {
     const nextStreak = streakRef.current + 1;
@@ -1059,236 +1081,25 @@ export const QuizView: React.FC<QuizViewProps> = ({
   };
 
   const buildPool = (): QuestionItem[] => {
-    // 1. Compatibility Mode
-    if (specialChallenge === 'compat') {
-      return compatList.map(c => ({
-        id: c.id,
-        title: c.lcd,
-        subtitle: 'Compatible Screen Model',
-        correctVal: c.fits,
-        priceKind: 'D',
-        rawItem: c,
-        breakdownStr: `Cross-compatible with: ${c.fits}`,
-        assignedMode: (['mcq', 'type', 'truefalse'] as const)[Math.floor(Math.random() * 3)]
-      }));
-    }
-
-    // 2. Price Tracker Quiz Mode (Respects Step 1 Price choice!)
-    if (specialChallenge === 'pricetracker') {
-      let trackerList = (priceChanges && priceChanges.length > 0) ? priceChanges : [];
-      if (trackerList.length === 0) {
-        trackerList = parts.slice(0, 30).map((p, i) => {
-          const type: 'new' | 'increase' | 'decrease' = (i % 3 === 0 ? 'increase' : (i % 3 === 1 ? 'decrease' : 'new'));
-          const oldD = type === 'new' ? 0 : (type === 'increase' ? Number((p.d * 0.85).toFixed(1)) : Number((p.d * 1.15).toFixed(1)));
-          const deltaD = Math.round((p.d - oldD) * 10) / 10;
-          return {
-            id: `pc-${p.id}`,
-            name: p.name,
-            cat: p.cat,
-            oldD,
-            newD: p.d,
-            oldUsd: Number((oldD / 3.67).toFixed(2)),
-            newUsd: p.usd,
-            type,
-            deltaD,
-            percentage: oldD > 0 ? Math.round(((p.d - oldD) / oldD) * 100) : 100,
-            date: new Date().toISOString().split('T')[0],
-            note: 'Tracked product change'
-          };
-        });
-      }
-
-      if (priceTrackerQuizFilter !== 'all') {
-        trackerList = trackerList.filter(c => c.type === priceTrackerQuizFilter);
-      }
-
-      return trackerList.map(item => {
-        const typeLabel = 
-          item.type === 'new' ? 'NEW PRODUCT ARRIVAL' :
-          item.type === 'increase' ? 'PRICE INCREASE' : 'PRICE DECREASE';
-        const oldInfo = item.type === 'new' 
-          ? `Category: ${item.cat} · Newly Added` 
-          : `Old Price was: ${fmt(item.oldD)} D ($${fmt(item.oldUsd)})`;
-
-        const matchedPart = parts.find(p => p.name.toLowerCase() === item.name.toLowerCase());
-        const targetKind: 'D' | 'costUsd' | 'salesPrice' =
-          pricePracticeTarget === 'all'
-            ? (['D', 'costUsd', 'salesPrice'][Math.floor(Math.random() * 3)] as 'D' | 'costUsd' | 'salesPrice')
-            : pricePracticeTarget === 'dirham'
-            ? 'D'
-            : pricePracticeTarget === 'costUsd'
-            ? 'costUsd'
-            : 'salesPrice';
-
-        const computedSales = matchedPart?.salesPrice ?? Number((item.newUsd * 1.3).toFixed(1));
-        const correctVal =
-          targetKind === 'D'
-            ? `${fmt(item.newD)} D`
-            : targetKind === 'costUsd'
-            ? `$${fmt(item.newUsd)}`
-            : `$${fmt(computedSales)}`;
-
-        return {
-          id: `pt-${item.id}`,
-          title: item.name,
-          subtitle: `${typeLabel} · ${oldInfo}`,
-          correctVal,
-          priceKind: targetKind,
-          rawItem: item,
-          breakdownStr: item.type === 'new'
-            ? `New Product: ${item.name} (${item.cat}) · Price D: ${fmt(item.newD)} D · USD+: $${fmt(item.newUsd)} · Sales $: $${fmt(computedSales)}`
-            : `Old: ${fmt(item.oldD)} D ($${fmt(item.oldUsd)}) ➔ New: ${fmt(item.newD)} D ($${fmt(item.newUsd)}) · Sales $: $${fmt(computedSales)} · Delta: ${item.deltaD > 0 ? '+' : ''}${fmt(item.deltaD)} D (${item.percentage}%)`,
-          assignedMode: (['mcq', 'type', 'truefalse'] as const)[Math.floor(Math.random() * 3)],
-          priceTrackerType: item.type,
-          oldD: item.oldD,
-          newD: item.newD,
-          oldUsd: item.oldUsd,
-          newUsd: item.newUsd,
-          deltaD: item.deltaD,
-          percentage: item.percentage,
-          date: item.date,
-          companyName: matchedPart?.companyName || (item as any).companyName,
-          shippingMethod: matchedPart?.shippingMethod || (item as any).shippingMethod || 'air',
-          origin: matchedPart?.origin || (item as any).origin || (item.cat && item.cat.includes('LCD') ? 'China' : 'Dubai')
-        };
-      });
-    }
-
-    // 3. Series Products Mode (Respects Step 1 Price choice & Step 2 Quiz Mode!)
-    if (specialChallenge === 'series') {
-      let modelsToPractice = availablePhoneModels;
-      if (selectedSeriesModel && selectedSeriesModel !== '__all__') {
-        modelsToPractice = [selectedSeriesModel];
-      }
-
-      const seriesPool: QuestionItem[] = [];
-      modelsToPractice.forEach(model => {
-        const modelParts = phoneModelsMap[model] || [];
-        modelParts.forEach((part, idx) => {
-          const makeSeriesQ = (
-            targetKind: 'D' | 'costUsd' | 'salesPrice',
-            label: string,
-            stepText?: string
-          ): QuestionItem => ({
-            id: `series-${model}-${part.id}-${targetKind}`,
-            title: part.name,
-            subtitle: `📱 Series: ${model} · Part ${idx + 1} of ${modelParts.length} (${part.cat})`,
-            priceTargetLabel: label,
-            priceStep: stepText || `Part ${idx + 1} of ${modelParts.length}`,
-            correctVal: getTargetPrice(part, targetKind),
-            priceKind: targetKind,
-            rawItem: part,
-            breakdownStr: `Model: ${model} · Part: ${part.name} (${part.cat}) ➔ Price D: ${fmt(part.d)} D · USD+: $${fmt(part.usd)} · Sales $: $${fmt(part.salesPrice)}`,
-            seriesModel: model,
-            seriesPartName: part.name,
-            seriesPartIndex: idx + 1,
-            seriesTotalParts: modelParts.length,
-            assignedMode: (['mcq', 'type', 'truefalse'] as const)[Math.floor(Math.random() * 3)],
-            companyName: part.companyName,
-            shippingMethod: part.shippingMethod || 'air',
-            origin: part.origin || (part.cat && part.cat.includes('LCD') ? 'China' : 'Dubai')
-          });
-
-          if (pricePracticeTarget === 'dirham') {
-            seriesPool.push(makeSeriesQ('D', 'Price D (Dirham AED)'));
-          } else if (pricePracticeTarget === 'costUsd') {
-            seriesPool.push(makeSeriesQ('costUsd', 'USD+ (Cost in USD)'));
-          } else if (pricePracticeTarget === 'salesPrice') {
-            seriesPool.push(makeSeriesQ('salesPrice', 'Sale Price ($)'));
-          } else {
-            const kinds: ('D' | 'costUsd' | 'salesPrice')[] = ['D', 'costUsd', 'salesPrice'];
-            const chosen = kinds[Math.floor(Math.random() * kinds.length)];
-            const label = chosen === 'D' ? 'Price D (Dirham AED)' : chosen === 'costUsd' ? 'USD+ (Cost in USD)' : 'Sale Price ($)';
-            seriesPool.push(makeSeriesQ(chosen, label));
-          }
-        });
-      });
-      return seriesPool;
-    }
-
-    // 4. Standard Catalog Changes Mode
-    if (mode === 'changes') {
-      const partsMap = new Map(parts.map(p => [p.name, p]));
-      return changesList
-        .filter(c => /LCD/i.test(c.cat) || /LCD/i.test(c.name))
-        .map(c => {
-          const actual = partsMap.get(c.name);
-          if (!actual) return null;
-          const target: 'D' | 'costUsd' | 'salesPrice' = 
-            pricePracticeTarget === 'all' 
-              ? (['D', 'costUsd', 'salesPrice'][Math.floor(Math.random() * 3)] as any) 
-              : pricePracticeTarget === 'dirham' ? 'D' : pricePracticeTarget === 'costUsd' ? 'costUsd' : 'salesPrice';
-
-          return {
-            id: `chg-${c.name}`,
-            title: c.name,
-            subtitle: c.type === 'new' ? 'NEW STOCK' : 'PRICE CHANGE',
-            correctVal: getTargetPrice(actual, target),
-            priceKind: target,
-            rawItem: actual,
-            breakdownStr: getBreakdown(actual),
-            companyName: actual.companyName,
-            shippingMethod: actual.shippingMethod || 'air',
-            origin: actual.origin || (actual.cat && actual.cat.includes('LCD') ? 'China' : 'Dubai')
-          };
-        })
-        .filter(Boolean) as QuestionItem[];
-    }
-
-    // 5. Standard Catalog Products Mode with Category, Custom, or Range filtering
-    let pool = selectedCats.length > 0 
-      ? parts.filter(p => selectedCats.includes(p.cat)) 
-      : [...parts];
-
-    if (selMode === 'custom') {
-      pool = parts.filter(p => customPickedIds.has(p.id));
-    } else if (selMode === 'range') {
-      if (sortOrder === 'cheap') {
-        pool.sort((a, b) => a.d - b.d);
-      } else if (sortOrder === 'expensive') {
-        pool.sort((a, b) => b.d - a.d);
-      } else {
-        pool.sort((a, b) => a.name.localeCompare(b.name));
-      }
-      const startIdx = Math.max(0, startRank - 1);
-      pool = pool.slice(startIdx, startIdx + questionCount);
-    } else if (shuffleOrder) {
-      pool = shuffleArray(pool);
-    }
-
-    return pool.map(p => {
-      let targetKind: 'D' | 'costUsd' | 'salesPrice' = 'D';
-      if (pricePracticeTarget === 'all') {
-        const kinds: ('D' | 'costUsd' | 'salesPrice')[] = ['D', 'costUsd', 'salesPrice'];
-        targetKind = kinds[Math.floor(Math.random() * kinds.length)];
-      } else if (pricePracticeTarget === 'dirham') {
-        targetKind = 'D';
-      } else if (pricePracticeTarget === 'costUsd') {
-        targetKind = 'costUsd';
-      } else if (pricePracticeTarget === 'salesPrice') {
-        targetKind = 'salesPrice';
-      }
-
-      // Freeze an immutable snapshot of part prices when building the quiz pool
-      const frozenPart: SparePartItem = { ...p };
-      return {
-        id: frozenPart.id,
-        title: frozenPart.name,
-        subtitle: frozenPart.cat,
-        correctVal: getTargetPrice(frozenPart, targetKind),
-        priceKind: targetKind,
-        rawItem: frozenPart,
-        allThreeAnswers: {
-          d: frozenPart.d,
-          usd: frozenPart.usd,
-          salesPrice: frozenPart.salesPrice
-        },
-        breakdownStr: getBreakdown(frozenPart),
-        assignedMode: (['mcq', 'type', 'truefalse'] as const)[Math.floor(Math.random() * 3)],
-        companyName: frozenPart.companyName,
-        shippingMethod: frozenPart.shippingMethod || 'air',
-        origin: frozenPart.origin || (frozenPart.cat && frozenPart.cat.includes('LCD') ? 'China' : 'Dubai')
-      };
+    return buildQuizQuestionPool({
+      specialChallenge,
+      mode,
+      pricePracticeTarget,
+      parts,
+      compatList,
+      changesList,
+      priceChanges,
+      priceTrackerQuizFilter,
+      selectedSeriesModel,
+      availablePhoneModels,
+      phoneModelsMap,
+      selMode,
+      selectedCats,
+      customPickedIds,
+      sortOrder,
+      startRank,
+      questionCount,
+      shuffleOrder
     });
   };
 
@@ -1301,7 +1112,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
     const rawPool = buildPool();
     if (rawPool.length === 0) {
       sound.playWrong();
-      setQuizSetupError("Please select at least one product category or model.");
+      setQuizSetupError(
+        pricePracticeTarget === 'yuan'
+          ? "No products with a valid Yuan (¥) price greater than 0 were found in the current selection."
+          : "Please select at least one product category or model."
+      );
       return;
     }
     setQuizSetupError(null);
@@ -1443,7 +1258,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
         id: w.questionId || `retry-${idx}-${w.title}`,
         title: w.title,
         correctVal: w.correct,
-        priceKind: 'D',
+        priceKind: w.correct.startsWith('¥') ? 'yuan' : 'D',
         rawItem: snap,
         breakdownStr: w.breakdown,
         companyName: w.companyName || snap?.companyName,
@@ -1527,49 +1342,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
     if (quizPhase !== 'running') return [];
     const currentQ = currentQuestions[currentIndex];
     if (!currentQ) return [];
-
-    const correct = currentQ.correctVal;
-    const options = new Set<string>([correct]);
-
-    if (specialChallenge === 'compat') {
-      const allFits = compatList.map(c => c.fits);
-      const shuffled = [...allFits].sort(() => Math.random() - 0.5);
-      for (const fit of shuffled) {
-        if (options.size >= 4) break;
-        options.add(fit);
-      }
-    } else if (specialChallenge === 'pricetracker' && currentQ.priceKind === 'D') {
-      if (currentQ.oldD && currentQ.oldD > 0) {
-        options.add(`${fmt(currentQ.oldD)} D`);
-      }
-      const shuffled = [...parts].sort(() => Math.random() - 0.5);
-      for (const p of shuffled) {
-        if (options.size >= 4) break;
-        options.add(`${fmt(p.d)} D`);
-      }
-    } else if (currentQ.priceKind === 'allThree') {
-      const otherParts = shuffleArray(parts.filter(p => p.name !== currentQ.title));
-      for (const p of otherParts) {
-        if (options.size >= 4) break;
-        options.add(`${fmt(p.d)} D · $${fmt(p.usd)} · $${fmt(p.salesPrice)}`);
-      }
-      if (options.size < 4 && currentQ.allThreeAnswers) {
-        const { d, usd, salesPrice } = currentQ.allThreeAnswers;
-        options.add(`${fmt(d * 1.2)} D · $${fmt(usd * 1.2)} · $${fmt(salesPrice * 1.2)}`);
-        options.add(`${fmt(d * 0.8)} D · $${fmt(usd * 0.8)} · $${fmt(salesPrice * 0.8)}`);
-        options.add(`${fmt(d * 1.5)} D · $${fmt(usd * 1.5)} · $${fmt(salesPrice * 1.5)}`);
-      }
-    } else {
-      const targetKind = currentQ.priceKind as ('D' | 'costUsd' | 'salesPrice' | 'yuan');
-      const shuffledParts = shuffleArray(parts);
-      for (const p of shuffledParts) {
-        if (options.size >= 4) break;
-        const candidate = getTargetPrice(p, targetKind);
-        options.add(candidate);
-      }
-    }
-
-    return shuffleArray(Array.from(options));
+    return generateMcqOptionsForQuestion(currentQ, parts, compatList, specialChallenge);
   }, [quizPhase, currentIndex, currentQuestions, specialChallenge, parts, compatList]);
 
   const handleSelectOption = (opt: string) => {
@@ -1628,18 +1401,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
     if (timerRef.current) clearInterval(timerRef.current);
 
     const currentQ = currentQuestions[currentIndex];
-    let isCorrect = false;
-    if (specialChallenge === 'compat' || currentQ.subtitle === 'Compatible Screen Model') {
-      const u = typeInputValue.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-      const c = currentQ.correctVal.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-      isCorrect = u.length >= 2 && (c === u || c.includes(u) || u.includes(c));
-    } else {
-      const cleanUser = typeInputValue.trim().toLowerCase().replace(/[^0-9.]/g, '');
-      const cleanCorrect = currentQ.correctVal.toLowerCase().replace(/[^0-9.]/g, '');
-      const userNum = parseFloat(cleanUser);
-      const correctNum = parseFloat(cleanCorrect);
-      isCorrect = !isNaN(userNum) && !isNaN(correctNum) && Math.abs(userNum - correctNum) < 0.25;
-    }
+    const isCorrect = evaluateTypedQuizAnswer(typeInputValue, currentQ, specialChallenge);
 
     if (isCorrect) {
       handleScoreIncrease();
@@ -1664,28 +1426,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
     if (quizPhase !== 'running') return { shownVal: '', isActuallyTrue: true };
     const currentQ = currentQuestions[currentIndex];
     if (!currentQ) return { shownVal: '', isActuallyTrue: true };
-
-    const shouldBeTrue = Math.random() > 0.5;
-    if (shouldBeTrue) {
-      return { shownVal: currentQ.correctVal, isActuallyTrue: true };
-    } else {
-      if (specialChallenge === 'compat') {
-        const otherCompat = compatList.find(c => c.fits !== currentQ.correctVal);
-        return { shownVal: otherCompat ? otherCompat.fits : 'iPhone 13 Pro / 13 Pro Max', isActuallyTrue: false };
-      }
-      if (currentQ.priceKind === 'allThree') {
-        const other = parts.find(p => p.name !== currentQ.title);
-        const fake = other 
-          ? `${fmt(other.d)} D · $${fmt(other.usd)} · $${fmt(other.salesPrice)}`
-          : (currentQ.allThreeAnswers 
-              ? `${fmt(currentQ.allThreeAnswers.d * 1.3)} D · $${fmt(currentQ.allThreeAnswers.usd * 1.3)} · $${fmt(currentQ.allThreeAnswers.salesPrice * 1.3)}`
-              : '24.5 D · $6.8 · $6.8');
-        return { shownVal: fake, isActuallyTrue: false };
-      }
-      const other = parts.find(p => p.name !== currentQ.title);
-      const fake = other ? getTargetPrice(other, currentQ.priceKind) : '$24.5';
-      return { shownVal: fake, isActuallyTrue: false };
-    }
+    return generateTrueFalseDataForQuestion(currentQ, parts, compatList, specialChallenge);
   }, [quizPhase, currentIndex, currentQuestions, parts, compatList, specialChallenge]);
 
   // Determine active question mode (supports 'any' mode where each question can be MCQ, Type, or T/F)
@@ -1775,7 +1516,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
       return "COMPATIBILITY · Which Phone Models Fit This LCD?";
     }
     if (q.priceTrackerType) {
-      const kindText = q.priceKind === 'D' ? 'Price D (AED)' : q.priceKind === 'costUsd' ? 'USD+ (Cost)' : 'Sale Price ($)';
+      const kindText =
+        q.priceKind === 'D' ? 'Price D (AED)' :
+        q.priceKind === 'yuan' ? 'Price Yuan (¥)' :
+        q.priceKind === 'costUsd' ? 'USD+ (Cost)' :
+        'Sale Price ($)';
       if (q.priceTrackerType === 'new') return `NEW PRODUCT ARRIVAL · What is the New ${kindText}?`;
       if (q.priceTrackerType === 'increase') return `PRICE INCREASE (Price Up) · What is the New ${kindText}?`;
       return `PRICE DECREASE (Price Down) · What is the New ${kindText}?`;
@@ -1784,7 +1529,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
     if (q.priceKind === 'allThree') return "Price D / USD + / Sale · Enter All 3 Prices";
     if (q.priceKind === 'D') return "What is the Price D (Dirham AED)?";
     if (q.priceKind === 'costUsd') return "What is the USD+ (Cost = D/3.67)?";
-    if (q.priceKind === 'yuan') return "What is the Yuan ¥ (China RMB)?";
+    if (q.priceKind === 'yuan') return "What is the Price Yuan (¥ China RMB)?";
     return "What is the Sale Price ($)?";
   };
 
@@ -1976,12 +1721,13 @@ export const QuizView: React.FC<QuizViewProps> = ({
             <label className="block text-xs font-medium uppercase tracking-wider text-cyan-400">
               1. Choose Price to Practice:
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
               {[
                 { id: 'dirham', title: 'Price D (Dirham)', desc: 'Supplier AED price (e.g. 115 D)', color: 'text-cyan-400' },
+                { id: 'yuan', title: 'Price Yuan (¥)', desc: 'China Supplier Price (RMB) · e.g. ¥12.00', color: 'text-yellow-400' },
                 { id: 'costUsd', title: 'USD+ (Cost in USD)', desc: 'Formula: Price D / 3.67 + Expense', color: 'text-emerald-400' },
                 { id: 'salesPrice', title: 'Sales $ (Retail)', desc: 'Customer price = USD+ * 1.30', color: 'text-violet-400' },
-                { id: 'all', title: 'All 3 (Mixed)', desc: 'Rotate between Price D, USD+, and Sales $', color: 'text-slate-300' }
+                { id: 'all', title: 'All 4 (Mixed)', desc: 'Rotate between Price D, Yuan ¥, USD+, and Sales $', color: 'text-slate-300' }
               ].map(pt => (
                 <button
                   key={pt.id}
@@ -3376,21 +3122,33 @@ export const QuizView: React.FC<QuizViewProps> = ({
                     </span>
                   )}
                 </div>
-                {currentQuestions[currentIndex].priceTrackerType !== 'new' && (
-                  <div className="grid grid-cols-2 gap-2 text-xs font-mono pt-1">
-                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">Old Price was:</span>
-                      <span className="font-bold text-slate-200">{fmt(currentQuestions[currentIndex].oldD || 0)} D</span>
-                      <span className="text-slate-400 ml-1.5">(${fmt(currentQuestions[currentIndex].oldUsd || 0)})</span>
+                {currentQuestions[currentIndex].priceTrackerType !== 'new' && (() => {
+                  const q = currentQuestions[currentIndex];
+                  const pc = q.rawItem as PriceChangeRecord;
+                  const isYuanPc = pc?.priceField === 'yuan' || pc?.currency === 'CNY';
+                  const oldYuanVal = parsePositivePrice(pc?.oldValue ?? pc?.oldD) ?? 0;
+                  return (
+                    <div className="grid grid-cols-2 gap-2 text-xs font-mono pt-1">
+                      <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block font-sans">Old Price was:</span>
+                        {isYuanPc ? (
+                          <span className="font-bold text-yellow-300">¥{fmtYuan(oldYuanVal)}</span>
+                        ) : (
+                          <>
+                            <span className="font-bold text-slate-200">{fmt(q.oldD || 0)} D</span>
+                            <span className="text-slate-400 ml-1.5">(${fmt(q.oldUsd || 0)})</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
+                        <span className="text-[10px] text-slate-400 block font-sans">Price Movement:</span>
+                        <span className={`font-bold ${q.priceTrackerType === 'increase' ? 'text-amber-400' : 'text-emerald-400'}`}>
+                          {q.priceTrackerType === 'increase' ? 'Supplier Price Up 📈' : 'Supplier Price Down 📉'}
+                        </span>
+                      </div>
                     </div>
-                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-                      <span className="text-[10px] text-slate-400 block font-sans">Price Movement:</span>
-                      <span className={`font-bold ${currentQuestions[currentIndex].priceTrackerType === 'increase' ? 'text-amber-400' : 'text-emerald-400'}`}>
-                        {currentQuestions[currentIndex].priceTrackerType === 'increase' ? 'Supplier Price Up 📈' : 'Supplier Price Down 📉'}
-                      </span>
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             )}
 
@@ -3701,7 +3459,13 @@ export const QuizView: React.FC<QuizViewProps> = ({
                   disabled={isAnswered}
                   value={typeInputValue}
                   onChange={(e) => setTypeInputValue(e.target.value)}
-                  placeholder={specialChallenge === 'compat' ? 'Type compatible phone models...' : 'Type number (e.g. 115 or 32.02)...'}
+                  placeholder={
+                    specialChallenge === 'compat'
+                      ? 'Type compatible phone models...'
+                      : currentQuestions[currentIndex].priceKind === 'yuan'
+                      ? 'Type Yuan price (e.g. 12.00 or 3.65)...'
+                      : 'Type number (e.g. 115 or 32.02)...'
+                  }
                   className="w-full bg-[#070c18] border-2 border-slate-700 focus:border-cyan-400 rounded-2xl px-6 py-5 text-2xl sm:text-3xl text-center text-white font-mono font-medium outline-none placeholder-slate-600 shadow-inner"
                 />
               </div>
@@ -3769,27 +3533,44 @@ export const QuizView: React.FC<QuizViewProps> = ({
               )}
 
               {/* Price Tracker Old Price vs New Price Review Box (Feature 1 & 2C) */}
-              {currentQuestions[currentIndex].priceTrackerType && (
-                <div className="mt-3 p-3 bg-slate-900/90 rounded-xl border border-slate-800 text-xs font-mono max-w-lg mx-auto grid grid-cols-2 gap-2 text-left">
-                  <div>
-                    <span className="text-[10px] text-slate-400 block font-sans">Previous Old Price:</span>
-                    <span className="font-bold text-slate-300">
-                      {currentQuestions[currentIndex].priceTrackerType === 'new' ? 'None (New)' : `${fmt(currentQuestions[currentIndex].oldD || 0)} D ($${fmt(currentQuestions[currentIndex].oldUsd || 0)})`}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[10px] text-emerald-400 block font-sans">Current New Price:</span>
-                    <span className="font-bold text-emerald-300">{fmt(currentQuestions[currentIndex].newD || 0)} D (${fmt(currentQuestions[currentIndex].newUsd || 0)})</span>
-                  </div>
-                  {currentQuestions[currentIndex].deltaD !== undefined && currentQuestions[currentIndex].priceTrackerType !== 'new' && (
-                    <div className="col-span-2 pt-1 border-t border-slate-800 text-[11px] text-slate-300">
-                      Difference: <strong className={currentQuestions[currentIndex].deltaD > 0 ? 'text-amber-400' : 'text-emerald-400'}>
-                        {currentQuestions[currentIndex].deltaD > 0 ? '+' : ''}{fmt(currentQuestions[currentIndex].deltaD)} D ({currentQuestions[currentIndex].percentage}%)
-                      </strong>
+              {currentQuestions[currentIndex].priceTrackerType && (() => {
+                const q = currentQuestions[currentIndex];
+                const pc = q.rawItem as PriceChangeRecord;
+                const isYuanPc = pc?.priceField === 'yuan' || pc?.currency === 'CNY';
+                const oldYuanVal = parsePositivePrice(pc?.oldValue ?? pc?.oldD) ?? 0;
+                const newYuanVal = parsePositivePrice(pc?.newValue ?? pc?.newD) ?? 0;
+                const deltaYuanVal = pc?.deltaValue ?? pc?.deltaD ?? 0;
+                return (
+                  <div className="mt-3 p-3 bg-slate-900/90 rounded-xl border border-slate-800 text-xs font-mono max-w-lg mx-auto grid grid-cols-2 gap-2 text-left">
+                    <div>
+                      <span className="text-[10px] text-slate-400 block font-sans">Previous Old Price:</span>
+                      <span className="font-bold text-slate-300">
+                        {q.priceTrackerType === 'new'
+                          ? 'None (New)'
+                          : isYuanPc
+                          ? `¥${fmtYuan(oldYuanVal)}`
+                          : `${fmt(q.oldD || 0)} D ($${fmt(q.oldUsd || 0)})`}
+                      </span>
                     </div>
-                  )}
-                </div>
-              )}
+                    <div>
+                      <span className="text-[10px] text-emerald-400 block font-sans">Current New Price:</span>
+                      <span className="font-bold text-emerald-300">
+                        {isYuanPc ? `¥${fmtYuan(newYuanVal)}` : `${fmt(q.newD || 0)} D ($${fmt(q.newUsd || 0)})`}
+                      </span>
+                    </div>
+                    {q.deltaD !== undefined && q.priceTrackerType !== 'new' && (
+                      <div className="col-span-2 pt-1 border-t border-slate-800 text-[11px] text-slate-300">
+                        Difference:{' '}
+                        <strong className={(isYuanPc ? deltaYuanVal : q.deltaD) > 0 ? 'text-amber-400' : 'text-emerald-400'}>
+                          {isYuanPc
+                            ? `${deltaYuanVal > 0 ? '+' : ''}¥${fmtYuan(Math.abs(deltaYuanVal))} (${q.percentage}%)`
+                            : `${q.deltaD > 0 ? '+' : ''}${fmt(q.deltaD)} D (${q.percentage}%)`}
+                        </strong>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="pt-2 flex items-center justify-center gap-3">
                 <button

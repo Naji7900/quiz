@@ -13,6 +13,16 @@ import {
   computePhasedSessionStats,
   serializePhasedSessionToProgressRecord,
   deserializeProgressRecordToPhasedSession,
+  parsePositivePrice,
+  fmtQuizYuan,
+  hasValidYuanPrice,
+  getValidPriceKindsForPart,
+  getAvailableQuizPoolCount,
+  buildQuizQuestionPool,
+  generateMcqOptionsForQuestion,
+  generateTrueFalseDataForQuestion,
+  evaluateTypedQuizAnswer,
+  type BuildQuizPoolParams,
   type QuestionItem
 } from '../src/utils/quizPhaseEngine';
 
@@ -390,3 +400,300 @@ test('Phased Quiz: Google Sheets serialization stays under 50k cell limit for 53
     fullQuestions.length
   );
 });
+
+// ============================================================================
+// FEATURE 3: YUAN PRICE PRACTICE & ALL 4 (MIXED) QUIZ TESTS
+// ============================================================================
+
+function makeMixedCatalogParts(): SparePartItem[] {
+  return [
+    {
+      id: 'cn-1',
+      cat: 'Redmi LCD',
+      name: 'REDMI A3 / A3X LCD',
+      d: 100, // Deliberately different from converted Yuan so we verify actual saved Yuan is used
+      usd: 1.5,
+      yuan: 3.65,
+      salesPrice: 2.3,
+      salesPriceD: 8.4,
+      expense: 0.2,
+      companyName: 'Shenzhen Co',
+      origin: 'China',
+      shippingMethod: 'sea'
+    },
+    {
+      id: 'cn-2',
+      cat: 'Infinix LCD',
+      name: 'INFINIX SMART 8 LCD',
+      d: 50,
+      usd: 2.1,
+      yuan: 12,
+      salesPrice: 2.8,
+      salesPriceD: 10.3,
+      expense: 0.2,
+      companyName: 'Shenzhen Co',
+      origin: 'China',
+      shippingMethod: 'air'
+    },
+    {
+      id: 'cn-3',
+      cat: 'Tecno LCD',
+      name: 'TECNO SPARK 20 LCD',
+      d: 0, // China-only product with NO Dirham price
+      usd: 2.4,
+      yuan: 13.8,
+      salesPrice: 3.2,
+      salesPriceD: 11.7,
+      expense: 0.2,
+      companyName: 'Guangzhou LCD',
+      origin: 'China',
+      shippingMethod: 'air'
+    },
+    {
+      id: 'dxb-1',
+      cat: 'Samsung Battery',
+      name: 'SAMSUNG A15 BATTERY',
+      d: 19.5,
+      usd: 5.5,
+      yuan: 0, // Zero Yuan -> must be excluded from Yuan practice
+      salesPrice: 6.0,
+      salesPriceD: 22.0,
+      expense: 0.19,
+      companyName: 'Dubai Royal',
+      origin: 'Dubai',
+      shippingMethod: 'air'
+    },
+    {
+      id: 'dxb-2',
+      cat: 'iPhone Flex',
+      name: 'IPHONE 13 FLEX CHARGER',
+      d: 15,
+      usd: 4.2,
+      yuan: undefined as unknown as number, // Missing Yuan -> must be excluded
+      salesPrice: 5.0,
+      salesPriceD: 18.4,
+      expense: 0.11,
+      companyName: 'Dubai Royal',
+      origin: 'Dubai',
+      shippingMethod: 'sea'
+    },
+    {
+      id: 'dxb-3',
+      cat: 'iPhone Glass',
+      name: 'IPHONE 14 BACK GLASS',
+      d: 10,
+      usd: 2.8,
+      yuan: '' as unknown as number, // Empty string Yuan -> must be excluded
+      salesPrice: 3.5,
+      salesPriceD: 12.8,
+      expense: 0.08,
+      companyName: 'Dubai Royal',
+      origin: 'Dubai',
+      shippingMethod: 'air'
+    }
+  ];
+}
+
+function makeBasePoolParams(parts: SparePartItem[], overrides: Partial<BuildQuizPoolParams> = {}): BuildQuizPoolParams {
+  return {
+    specialChallenge: 'catalog',
+    mode: 'mcq',
+    pricePracticeTarget: 'yuan',
+    parts,
+    compatList: [
+      { id: 'c1', lcd: 'LCD A15', fits: 'A15 / A25', note: '' },
+      { id: 'c2', lcd: 'LCD X13', fits: 'iPhone 13', note: '' }
+    ],
+    changesList: [],
+    priceChanges: [],
+    priceTrackerQuizFilter: 'all',
+    selectedSeriesModel: '__all__',
+    availablePhoneModels: ['A3', 'A15'],
+    phoneModelsMap: {
+      A3: [parts[0], parts[3]], // 1 valid Yuan, 1 zero Yuan
+      A15: [parts[3], parts[4]] // 0 valid Yuan
+    },
+    selMode: 'random',
+    selectedCats: [],
+    customPickedIds: new Set(),
+    sortOrder: 'cheap',
+    startRank: 1,
+    questionCount: 20,
+    shuffleOrder: false,
+    ...overrides
+  };
+}
+
+test('Yuan Price Practice: filters strictly > 0, preserves decimals (¥3.65, ¥12.00, ¥13.80), and updates eligible count', () => {
+  const parts = makeMixedCatalogParts();
+  assert.equal(parsePositivePrice(3.65), 3.65);
+  assert.equal(parsePositivePrice(0), null);
+  assert.equal(parsePositivePrice(''), null);
+  assert.equal(parsePositivePrice(undefined), null);
+  assert.equal(fmtQuizYuan(12), '12.00');
+  assert.equal(fmtQuizYuan(13.8), '13.80');
+  assert.equal(hasValidYuanPrice(parts[0]), true);
+  assert.equal(hasValidYuanPrice(parts[3]), false);
+  assert.equal(hasValidYuanPrice(parts[4]), false);
+  assert.equal(hasValidYuanPrice(parts[5]), false);
+
+  const dirhamCount = getAvailableQuizPoolCount(makeBasePoolParams(parts, { pricePracticeTarget: 'dirham' }));
+  const yuanCount = getAvailableQuizPoolCount(makeBasePoolParams(parts, { pricePracticeTarget: 'yuan' }));
+  const mixedCount = getAvailableQuizPoolCount(makeBasePoolParams(parts, { pricePracticeTarget: 'all' }));
+
+  assert.equal(dirhamCount, 6);
+  assert.equal(yuanCount, 3);
+  assert.equal(mixedCount, 6);
+
+  const yuanPool = buildQuizQuestionPool(makeBasePoolParams(parts, { pricePracticeTarget: 'yuan' }));
+  assert.equal(yuanPool.length, 3);
+  assert.deepEqual(
+    yuanPool.map((q) => q.correctVal),
+    ['¥3.65', '¥12.00', '¥13.80']
+  );
+  assert.ok(yuanPool.every((q) => q.priceKind === 'yuan'));
+  // Ensure actual saved Yuan (¥3.65) is used, NOT converted from d=100 (which would be ~¥197)
+  assert.equal(yuanPool[0].correctVal, '¥3.65');
+});
+
+test('All 4 (Mixed) Mode: asks only valid price types per product across all 4 targets', () => {
+  const parts = makeMixedCatalogParts();
+  // China-only item with d=0 has only yuan, costUsd, salesPrice
+  assert.deepEqual(getValidPriceKindsForPart(parts[2]), ['yuan', 'costUsd', 'salesPrice']);
+  // Dubai-only item with yuan=0 has only D, costUsd, salesPrice
+  assert.deepEqual(getValidPriceKindsForPart(parts[3]), ['D', 'costUsd', 'salesPrice']);
+  // Full item with all 4 > 0 has all 4 kinds
+  assert.deepEqual(getValidPriceKindsForPart(parts[0]), ['D', 'yuan', 'costUsd', 'salesPrice']);
+
+  // Sweep randomFn values [0..0.99] to verify mixed mode never emits invalid kinds
+  for (const r of [0.0, 0.25, 0.5, 0.75, 0.99]) {
+    const mixedPool = buildQuizQuestionPool(
+      makeBasePoolParams(parts, { pricePracticeTarget: 'all', randomFn: () => r })
+    );
+    assert.equal(mixedPool.length, 6);
+    const chinaOnlyQ = mixedPool.find((q) => q.id === 'cn-3')!;
+    assert.notEqual(chinaOnlyQ.priceKind, 'D');
+    const dubaiZeroYuanQ = mixedPool.find((q) => q.id === 'dxb-1')!;
+    assert.notEqual(dubaiZeroYuanQ.priceKind, 'yuan');
+  }
+});
+
+test('Yuan Practice Compatibility: MCQ, Type Price, True/False, Any, Match, Series, Price Tracker, Compat, and Phased Roundtrip', () => {
+  const parts = makeMixedCatalogParts();
+  const yuanPool = buildQuizQuestionPool(makeBasePoolParams(parts, { pricePracticeTarget: 'yuan' }));
+
+  // 1. Multiple Choice: 4 positive ¥ options, never ¥0.00, always contains exact answer
+  for (const q of yuanPool) {
+    const opts = generateMcqOptionsForQuestion(q, parts, [], 'catalog');
+    assert.equal(opts.length, 4);
+    assert.ok(opts.includes(q.correctVal));
+    assert.ok(opts.every((o) => o.startsWith('¥') && o !== '¥0.00'));
+  }
+
+  // 2. Type Price: decimal precision check (¥3.65, ¥12.00, ¥13.80)
+  assert.equal(evaluateTypedQuizAnswer('3.65', yuanPool[0], 'catalog'), true);
+  assert.equal(evaluateTypedQuizAnswer('¥3.65', yuanPool[0], 'catalog'), true);
+  assert.equal(evaluateTypedQuizAnswer('3.60', yuanPool[0], 'catalog'), false);
+  assert.equal(evaluateTypedQuizAnswer('12', yuanPool[1], 'catalog'), true);
+  assert.equal(evaluateTypedQuizAnswer('12.00', yuanPool[1], 'catalog'), true);
+  assert.equal(evaluateTypedQuizAnswer('13.8', yuanPool[2], 'catalog'), true);
+  assert.equal(evaluateTypedQuizAnswer('13.80', yuanPool[2], 'catalog'), true);
+
+  // 3. True / False: true displays exact ¥, false never displays ¥0.00 or identical value
+  const tfTrue = generateTrueFalseDataForQuestion(yuanPool[0], parts, [], 'catalog', true);
+  assert.equal(tfTrue.isActuallyTrue, true);
+  assert.equal(tfTrue.shownVal, '¥3.65');
+
+  const tfFalse = generateTrueFalseDataForQuestion(yuanPool[0], parts, [], 'catalog', false);
+  assert.equal(tfFalse.isActuallyTrue, false);
+  assert.ok(tfFalse.shownVal.startsWith('¥'));
+  assert.notEqual(tfFalse.shownVal, '¥0.00');
+  assert.notEqual(tfFalse.shownVal, yuanPool[0].correctVal);
+
+  // 4. Series Products: filters to parts with valid Yuan only and renumbers indices
+  const seriesYuanCount = getAvailableQuizPoolCount(
+    makeBasePoolParams(parts, { specialChallenge: 'series', pricePracticeTarget: 'yuan' })
+  );
+  assert.equal(seriesYuanCount, 1);
+  const seriesYuanPool = buildQuizQuestionPool(
+    makeBasePoolParams(parts, { specialChallenge: 'series', pricePracticeTarget: 'yuan' })
+  );
+  assert.equal(seriesYuanPool.length, 1);
+  assert.equal(seriesYuanPool[0].correctVal, '¥3.65');
+  assert.equal(seriesYuanPool[0].seriesPartIndex, 1);
+  assert.equal(seriesYuanPool[0].seriesTotalParts, 1);
+
+  // 5. Price Tracker Quiz: includes records with Yuan data (either priceField:'yuan' or matchedPart.yuan > 0) and excludes Dubai-only records
+  const priceChanges = [
+    {
+      id: 'pc-yuan-1',
+      name: 'TECNO SPARK 20 LCD',
+      cat: 'Tecno LCD',
+      oldD: 0,
+      newD: 0,
+      oldUsd: 0,
+      newUsd: 2.4,
+      type: 'increase' as const,
+      deltaD: 0,
+      percentage: 15,
+      date: '2026-12-01',
+      priceField: 'yuan' as const,
+      currency: 'CNY' as const,
+      oldValue: 12.0,
+      newValue: 13.8,
+      deltaValue: 1.8
+    },
+    {
+      id: 'pc-dxb-only',
+      name: 'SAMSUNG A15 BATTERY',
+      cat: 'Samsung Battery',
+      oldD: 18,
+      newD: 19.5,
+      oldUsd: 5.0,
+      newUsd: 5.5,
+      type: 'increase' as const,
+      deltaD: 1.5,
+      percentage: 8.3,
+      date: '2026-12-01'
+    }
+  ];
+  const ptYuanCount = getAvailableQuizPoolCount(
+    makeBasePoolParams(parts, { specialChallenge: 'pricetracker', pricePracticeTarget: 'yuan', priceChanges })
+  );
+  assert.equal(ptYuanCount, 1);
+  const ptYuanPool = buildQuizQuestionPool(
+    makeBasePoolParams(parts, { specialChallenge: 'pricetracker', pricePracticeTarget: 'yuan', priceChanges })
+  );
+  assert.equal(ptYuanPool.length, 1);
+  assert.equal(ptYuanPool[0].priceKind, 'yuan');
+  assert.equal(ptYuanPool[0].correctVal, '¥13.80');
+
+  // 6. Compatibility Quiz preserved regardless of pricePracticeTarget='yuan'
+  const compatPool = buildQuizQuestionPool(
+    makeBasePoolParams(parts, { specialChallenge: 'compat', pricePracticeTarget: 'yuan' })
+  );
+  assert.equal(compatPool.length, 2);
+  assert.equal(compatPool[0].correctVal, 'A15 / A25');
+
+  // 7. Phased session serialization roundtrips pricePracticeTarget='yuan' and ¥ decimals intact
+  const phasedYuan = createPhasedSession({
+    questions: yuanPool,
+    phaseSize: 10,
+    specialChallenge: 'catalog',
+    mode: 'any',
+    pricePracticeTarget: 'yuan',
+    isSurvivalMode: true,
+    timerDuration: 20,
+    shuffleOrder: false,
+    categoriesLabel: 'All Categories',
+    selectedCats: []
+  });
+  const record = serializePhasedSessionToProgressRecord(phasedYuan);
+  const restored = deserializeProgressRecordToPhasedSession(record, parts, [], []);
+  assert.ok(restored !== null);
+  assert.equal(restored!.pricePracticeTarget, 'yuan');
+  assert.equal(restored!.isSurvivalMode, true);
+  assert.equal(restored!.phases[0].questions[0].priceKind, 'yuan');
+  assert.equal(restored!.phases[0].questions[0].correctVal, '¥3.65');
+});
+

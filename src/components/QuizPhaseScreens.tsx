@@ -28,7 +28,9 @@ import {
   PhaseWrongAnswer,
   PricePracticeTarget,
   computePhasedSessionStats,
-  formatDurationCompact
+  formatDurationCompact,
+  parsePositivePrice,
+  fmtQuizYuan
 } from '../utils/quizPhaseEngine';
 import { sound } from '../services/soundService';
 
@@ -72,11 +74,13 @@ export const StudyPreviewScreen: React.FC<StudyPreviewScreenProps> = ({
       ? 'Compatibility (Fits Models)'
       : pricePracticeTarget === 'dirham'
       ? 'Price D (AED)'
+      : pricePracticeTarget === 'yuan'
+      ? 'Price Yuan (¥)'
       : pricePracticeTarget === 'costUsd'
       ? 'USD+ (Cost)'
       : pricePracticeTarget === 'salesPrice'
       ? 'Sales Price ($)'
-      : 'All 3 Prices (Mixed)';
+      : 'All 4 Prices (Mixed)';
 
   return (
     <div className="bg-[#0b111e] border-2 border-cyan-500/40 rounded-3xl p-4 sm:p-7 lg:p-8 shadow-2xl space-y-5 w-full animate-in fade-in duration-150">
@@ -221,7 +225,9 @@ export const StudyPreviewScreen: React.FC<StudyPreviewScreenProps> = ({
                   <th className={`py-3 px-3 text-right font-mono ${pricePracticeTarget === 'dirham' || pricePracticeTarget === 'all' ? 'text-cyan-300 bg-cyan-950/40' : 'text-cyan-400/80'}`}>
                     Price D {pricePracticeTarget === 'dirham' ? '★' : ''}
                   </th>
-                  <th className="py-3 px-3 text-right font-mono text-amber-300">Yuan ¥</th>
+                  <th className={`py-3 px-3 text-right font-mono ${pricePracticeTarget === 'yuan' || pricePracticeTarget === 'all' ? 'text-amber-300 bg-amber-950/40' : 'text-amber-400/80'}`}>
+                    Yuan ¥ {pricePracticeTarget === 'yuan' ? '★' : ''}
+                  </th>
                   <th className={`py-3 px-3 text-right font-mono ${pricePracticeTarget === 'costUsd' || pricePracticeTarget === 'all' ? 'text-emerald-300 bg-emerald-950/40' : 'text-emerald-400/80'}`}>
                     USD+ {pricePracticeTarget === 'costUsd' ? '★' : ''}
                   </th>
@@ -239,11 +245,17 @@ export const StudyPreviewScreen: React.FC<StudyPreviewScreenProps> = ({
                   const cat = part?.cat || pc?.cat || q.subtitle || '—';
                   const company = q.companyName || part?.companyName || '—';
                   const dVal = q.allThreeAnswers?.d ?? (pc ? pc.newD : part?.d);
-                  const yuanVal = typeof part?.yuan === 'number' && !isNaN(part.yuan) ? part.yuan : undefined;
+                  const yuanVal =
+                    parsePositivePrice(part?.yuan) ??
+                    (pc && (pc.priceField === 'yuan' || pc.currency === 'CNY')
+                      ? (parsePositivePrice(pc.newValue) ?? parsePositivePrice(pc.newD))
+                      : null) ??
+                    (q.priceKind === 'yuan' ? parsePositivePrice(q.correctVal) : null);
                   const usdVal = q.allThreeAnswers?.usd ?? (pc ? pc.newUsd : part?.usd);
                   const salesVal = q.allThreeAnswers?.salesPrice ?? part?.salesPrice;
 
                   const hlD = q.priceKind === 'D' || q.priceKind === 'allThree';
+                  const hlYuan = q.priceKind === 'yuan';
                   const hlUsd = q.priceKind === 'costUsd' || q.priceKind === 'allThree';
                   const hlSales = q.priceKind === 'salesPrice' || q.priceKind === 'allThree';
 
@@ -260,7 +272,7 @@ export const StudyPreviewScreen: React.FC<StudyPreviewScreenProps> = ({
                           <span>{q.origin === 'China' ? '🇨🇳 China' : '🇦🇪 Dubai'}</span>
                           {pricePracticeTarget === 'all' && (
                             <span className="px-1.5 py-0.2 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                              Quiz: {q.priceKind === 'D' ? 'Price D' : q.priceKind === 'costUsd' ? 'USD+' : 'Sales $'}
+                              Quiz: {q.priceKind === 'D' ? 'Price D' : q.priceKind === 'yuan' ? 'Yuan ¥' : q.priceKind === 'costUsd' ? 'USD+' : 'Sales $'}
                             </span>
                           )}
                         </div>
@@ -271,8 +283,8 @@ export const StudyPreviewScreen: React.FC<StudyPreviewScreenProps> = ({
                       <td className={`py-3 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap ${hlD ? 'text-cyan-300 bg-cyan-950/25' : 'text-slate-300'}`}>
                         {dVal !== undefined && dVal !== null ? `${fmtPrice(dVal)} D` : '—'}
                       </td>
-                      <td className="py-3 px-3 text-right font-mono font-semibold text-amber-300 tabular-nums whitespace-nowrap">
-                        {yuanVal !== undefined ? `¥${fmtPrice(yuanVal)}` : '—'}
+                      <td className={`py-3 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap ${hlYuan ? 'text-amber-300 bg-amber-950/25' : 'text-amber-300'}`}>
+                        {yuanVal !== null ? `¥${fmtQuizYuan(yuanVal)}` : '—'}
                       </td>
                       <td className={`py-3 px-3 text-right font-mono font-bold tabular-nums whitespace-nowrap ${hlUsd ? 'text-emerald-300 bg-emerald-950/25' : 'text-slate-300'}`}>
                         {usdVal !== undefined && usdVal !== null ? `$${fmtPrice(usdVal)}` : '—'}
@@ -297,7 +309,12 @@ export const StudyPreviewScreen: React.FC<StudyPreviewScreenProps> = ({
               const cat = part?.cat || pc?.cat || q.subtitle || '—';
               const company = q.companyName || part?.companyName || '—';
               const dVal = q.allThreeAnswers?.d ?? (pc ? pc.newD : part?.d);
-              const yuanVal = typeof part?.yuan === 'number' && !isNaN(part.yuan) ? part.yuan : undefined;
+              const yuanVal =
+                parsePositivePrice(part?.yuan) ??
+                (pc && (pc.priceField === 'yuan' || pc.currency === 'CNY')
+                  ? (parsePositivePrice(pc.newValue) ?? parsePositivePrice(pc.newD))
+                  : null) ??
+                (q.priceKind === 'yuan' ? parsePositivePrice(q.correctVal) : null);
               const usdVal = q.allThreeAnswers?.usd ?? (pc ? pc.newUsd : part?.usd);
               const salesVal = q.allThreeAnswers?.salesPrice ?? part?.salesPrice;
 
@@ -321,9 +338,9 @@ export const StudyPreviewScreen: React.FC<StudyPreviewScreenProps> = ({
                       <span className="text-[10px] text-slate-400 block font-sans">Price D</span>
                       <span className="text-cyan-300 font-bold">{dVal !== undefined ? `${fmtPrice(dVal)} D` : '—'}</span>
                     </div>
-                    <div className="p-2 rounded-xl bg-slate-900/70 border border-slate-800">
+                    <div className={`p-2 rounded-xl border ${q.priceKind === 'yuan' ? 'bg-amber-950/35 border-amber-500/50' : 'bg-slate-900/70 border-slate-800'}`}>
                       <span className="text-[10px] text-slate-400 block font-sans">Yuan ¥</span>
-                      <span className="text-amber-300 font-bold">{yuanVal !== undefined ? `¥${fmtPrice(yuanVal)}` : '—'}</span>
+                      <span className="text-amber-300 font-bold">{yuanVal !== null ? `¥${fmtQuizYuan(yuanVal)}` : '—'}</span>
                     </div>
                     <div className={`p-2 rounded-xl border ${q.priceKind === 'costUsd' ? 'bg-emerald-950/35 border-emerald-500/50' : 'bg-slate-900/70 border-slate-800'}`}>
                       <span className="text-[10px] text-slate-400 block font-sans">USD+</span>

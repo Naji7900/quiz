@@ -23,7 +23,9 @@ import {
   Loader2,
   FileSpreadsheet,
   ShieldAlert,
-  Eye
+  Eye,
+  ScanLine,
+  Database
 } from 'lucide-react';
 import {
   SparePartItem,
@@ -38,6 +40,9 @@ import {
   BulkDraftRow,
   BulkEvaluatedRow,
   BulkPricingContext,
+  BULK_AUTO_DETECT_CATEGORY,
+  isAutoDetectCategoryMode,
+  suggestCategoryForProductName,
   getTodayIsoDate,
   createEmptyBulkDraftRow,
   computeBulkDefaultUsdPreview,
@@ -55,6 +60,17 @@ import {
   saveBulkDraftLocal,
   loadBulkDraftLocal
 } from '../utils/bulkProductEngine';
+import {
+  NajiSalesRowFeedback,
+  NajiSalesCompletionSummary,
+  NajiSalesSuggestion,
+  applyFillNajiSalesToRows,
+  computeDraftRowUsdCost,
+  countManualSalesOverwriteConflicts,
+  formatNajiSalesPrice,
+  getRowLossWarning
+} from '../utils/najiSalesFillEngine';
+import { InvoiceScannerModal } from './InvoiceScannerModal';
 import { sound } from '../services/soundService';
 
 export interface BulkSaveRowResult {
@@ -127,7 +143,7 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
 
   const initialDefaults = (): BulkBatchDefaults => ({
     companyName: '',
-    category: categories[0] || 'IPhone / LCD',
+    category: BULK_AUTO_DETECT_CATEGORY,
     origin: 'Dubai',
     shippingMethod: 'air',
     airCargoRate: safeAir,
@@ -173,6 +189,10 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
   const [confirmClearDraft, setConfirmClearDraft] = useState(false);
   const [confirmCloseUnsaved, setConfirmCloseUnsaved] = useState(false);
   const [confirmReplaceOverrides, setConfirmReplaceOverrides] = useState(false);
+  const [showInvoiceScanner, setShowInvoiceScanner] = useState(false);
+  const [najiSalesFeedback, setNajiSalesFeedback] = useState<Record<string, NajiSalesRowFeedback>>({});
+  const [najiSalesSummary, setNajiSalesSummary] = useState<NajiSalesCompletionSummary | null>(null);
+  const [pendingNajiManualConflicts, setPendingNajiManualConflicts] = useState<number | null>(null);
 
   // Submission progress state
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -217,7 +237,10 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
     if (!isOpen) return;
     const saved = loadBulkDraftLocal();
     if (saved && saved.rows.length > 0 && saved.rows.some((r) => !isBulkDraftRowEmpty(r) && r.syncState !== 'synced_added' && r.syncState !== 'synced_updated')) {
-      setDefaults(saved.defaults);
+      setDefaults({
+        ...saved.defaults,
+        category: saved.defaults.category || BULK_AUTO_DETECT_CATEGORY
+      });
       if (saved.priceDefaults) setPriceDefaults(saved.priceDefaults);
       setRows(saved.rows);
       setRestoredDraftNotice(true);
@@ -235,6 +258,10 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
     setActiveCell(null);
     setEditingCell(null);
     setRunReport(null);
+    setShowInvoiceScanner(false);
+    setNajiSalesFeedback({});
+    setNajiSalesSummary(null);
+    setPendingNajiManualConflicts(null);
   }, [isOpen]);
 
   // Keep local draft safely persisted while editing (debounced for 48-100+ row typing smoothness)
@@ -295,6 +322,20 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
 
   const allUnsyncedSelected =
     unsyncedRowIds.length > 0 && selectedUnsyncedCount === unsyncedRowIds.length;
+
+  const isAutoDetectMode = isAutoDetectCategoryMode(defaults.category);
+
+  // Scroll highlighted autocomplete item into view when using ArrowUp/ArrowDown
+  useEffect(() => {
+    if (!activeAutocompleteDraftId || autocompleteIdx < 0 || typeof document === 'undefined') return;
+    const container = tableScrollRef.current || document;
+    const el = container.querySelector<HTMLElement>(
+      `[data-autocomplete-draft="${activeAutocompleteDraftId}"][data-autocomplete-idx="${autocompleteIdx}"]`
+    );
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeAutocompleteDraftId, autocompleteIdx]);
 
   if (!isOpen) return null;
 
@@ -465,6 +506,131 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
     sound.playTick();
     setConfirmReplaceOverrides(false);
     setRows((prev) => applyBatchDefaultsToRows(prev, defaults, pricingCtx, true));
+  };
+
+  const recomputeNajiSummaryState = (
+    nextRows: BulkDraftRow[],
+    nextFeedback: Record<string, NajiSalesRowFeedback>
+  ) => {
+    let filledCount = 0;
+    let manualPreservedCount = 0;
+    let noPreviousPriceCount = 0;
+    let needsConfirmationCount = 0;
+    let lossWarningCount = 0;
+
+    for (const r of nextRows) {
+      if (isBulkDraftRowEmpty(r) || r.syncState === 'synced_added' || r.syncState === 'synced_updated' || r.userAction === 'skip') {
+        continue;
+      }
+      const fb = nextFeedback[r.draftId];
+      if (fb?.status === 'filled') filledCount += 1;
+      else if (fb?.status === 'manual_preserved') manualPreservedCount += 1;
+      else if (fb?.status === 'no_previous_price') noPreviousPriceCount += 1;
+      else if (fb?.status === 'needs_confirmation') needsConfirmationCount += 1;
+
+      const usdCost = computeDraftRowUsdCost(r, defaults, safeYuan);
+      if (getRowLossWarning(usdCost, r.salesPriceInput).isLoss) {
+        lossWarningCount += 1;
+      }
+    }
+
+    setNajiSalesSummary({
+      filledCount,
+      manualPreservedCount,
+      noPreviousPriceCount,
+      needsConfirmationCount,
+      lossWarningCount
+    });
+  };
+
+  const handleRunFillNajiSales = (overwriteManualOverride?: boolean) => {
+    const nonEmptyCount = rows.filter(
+      (r) =>
+        !isBulkDraftRowEmpty(r) &&
+        r.syncState !== 'synced_added' &&
+        r.syncState !== 'synced_updated' &&
+        r.userAction !== 'skip'
+    ).length;
+
+    if (nonEmptyCount === 0) {
+      sound.playWrong();
+      setPasteNotice('Add at least one product before filling NAJI Sales prices.');
+      setTimeout(() => setPasteNotice(null), 4000);
+      return;
+    }
+
+    if (overwriteManualOverride === undefined) {
+      const conflicts = countManualSalesOverwriteConflicts(rows, defaults, parts);
+      if (conflicts > 0) {
+        sound.playTick();
+        setPendingNajiManualConflicts(conflicts);
+        return;
+      }
+    }
+
+    sound.playTick();
+    setPendingNajiManualConflicts(null);
+    const result = applyFillNajiSalesToRows(rows, defaults, parts, safeYuan, {
+      overwriteManualSales: Boolean(overwriteManualOverride)
+    });
+    setRows(result.rows);
+    setNajiSalesFeedback(result.feedbackByDraftId);
+    setNajiSalesSummary(result.summary);
+  };
+
+  const handleConfirmNajiSuggestion = (draftId: string, suggestion: NajiSalesSuggestion) => {
+    sound.playTick();
+    const formatted = formatNajiSalesPrice(suggestion.salesPrice);
+    const nextRows = rows.map((r) =>
+      r.draftId === draftId
+        ? {
+            ...r,
+            salesPriceInput: formatted,
+            salesPriceManual: true,
+            najiSalesRestored: true,
+            overrides: {
+              ...(r.overrides || {}),
+              salesPrice: true
+            }
+          }
+        : r
+    );
+    const nextFeedback: Record<string, NajiSalesRowFeedback> = {
+      ...najiSalesFeedback,
+      [draftId]: {
+        ...(najiSalesFeedback[draftId] || { draftId, candidates: [] }),
+        draftId,
+        status: 'filled',
+        appliedPrice: suggestion.salesPrice,
+        sourceLabel: `${suggestion.companyName || 'Catalog'} · ${suggestion.shippingMethod === 'sea' ? 'By Sea' : 'By Air'}`
+      }
+    };
+    setRows(nextRows);
+    setNajiSalesFeedback(nextFeedback);
+    if (najiSalesSummary) {
+      recomputeNajiSummaryState(nextRows, nextFeedback);
+    }
+  };
+
+  const handleRowSalesInputChange = (draftId: string, rawVal: string) => {
+    const nextRows = rows.map((r) =>
+      r.draftId === draftId
+        ? {
+            ...recalculateBulkRowFields(r, 'salesPrice', rawVal, pricingCtx),
+            najiSalesRestored: false,
+            overrides: { ...(r.overrides || {}), salesPrice: rawVal.trim() !== '' }
+          }
+        : r
+    );
+    setRows(nextRows);
+    if (najiSalesFeedback[draftId]) {
+      const nextFeedback = { ...najiSalesFeedback };
+      delete nextFeedback[draftId];
+      setNajiSalesFeedback(nextFeedback);
+      if (najiSalesSummary) {
+        recomputeNajiSummaryState(nextRows, nextFeedback);
+      }
+    }
   };
 
   const updateRowById = (draftId: string, updater: (r: BulkDraftRow) => BulkDraftRow) => {
@@ -660,7 +826,7 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
         else if (colIdx === 5) updateRowById(row.draftId, (r) => ({ ...recalculateBulkRowFields(r, 'd', '', pricingCtx), overrides: { ...(r.overrides || {}), d: false } }));
         else if (colIdx === 6) updateRowById(row.draftId, (r) => ({ ...recalculateBulkRowFields(r, 'yuan', '', pricingCtx), overrides: { ...(r.overrides || {}), yuan: false } }));
         else if (colIdx === 7) updateRowById(row.draftId, (r) => ({ ...recalculateBulkRowFields(r, 'usd', '', pricingCtx), overrides: { ...(r.overrides || {}), usd: false } }));
-        else if (colIdx === 8) updateRowById(row.draftId, (r) => ({ ...r, salesPriceInput: '', salesPriceManual: false, overrides: { ...(r.overrides || {}), salesPrice: false } }));
+        else if (colIdx === 8) updateRowById(row.draftId, (r) => ({ ...r, salesPriceInput: '', salesPriceManual: false, najiSalesRestored: false, overrides: { ...(r.overrides || {}), salesPrice: false } }));
         else if (colIdx === 9) updateRowById(row.draftId, (r) => ({ ...r, companyName: '', overrides: { ...(r.overrides || {}), companyName: true } }));
         return;
       }
@@ -678,7 +844,7 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
 
   const handleImportPaste = () => {
     if (!pasteText.trim()) return;
-    const parsed = parseBulkPasteText(pasteText, defaults, pricingCtx);
+    const parsed = parseBulkPasteText(pasteText, defaults, pricingCtx, categories, parts);
     if (parsed.length === 0) {
       sound.playWrong();
       setPasteNotice('No valid product rows detected. Include at least Product Name and Price columns.');
@@ -709,6 +875,9 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
     setPendingPriceOverwriteCount(null);
     setRestoredDraftNotice(false);
     setRunReport(null);
+    setNajiSalesFeedback({});
+    setNajiSalesSummary(null);
+    setPendingNajiManualConflicts(null);
     setStep('edit');
   };
 
@@ -886,6 +1055,9 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
     setRows([createEmptyBulkDraftRow(fresh), createEmptyBulkDraftRow(fresh), createEmptyBulkDraftRow(fresh)]);
     saveBulkDraftLocal(null);
     setRunReport(null);
+    setNajiSalesFeedback({});
+    setNajiSalesSummary(null);
+    setPendingNajiManualConflicts(null);
     setStep('edit');
   };
 
@@ -1232,10 +1404,12 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                   <div>
                     <label className="block text-[10px] font-semibold text-slate-400 uppercase mb-1">Category Default</label>
                     <select
+                      aria-label="Category Default"
                       value={defaults.category}
                       onChange={(e) => handleUpdateDefault('category', e.target.value)}
                       className="w-full bg-[#070c18] border border-slate-700 focus:border-cyan-400 rounded-xl px-2 py-1.5 text-xs text-white outline-none"
                     >
+                      <option value={BULK_AUTO_DETECT_CATEGORY}>Auto Detect Category</option>
                       {categories.map((c) => (
                         <option key={c} value={c}>{c}</option>
                       ))}
@@ -1437,6 +1611,20 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                   >
                     Apply Bulk Prices
                   </button>
+
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => {
+                      sound.playTick();
+                      setShowInvoiceScanner(true);
+                    }}
+                    className="px-3 py-1 rounded-lg bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-500/60 hover:border-cyan-400 disabled:opacity-40 text-cyan-200 hover:text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                    title="Scan a supplier invoice (JPG, PNG, PDF, Ctrl+V) with Gemini AI"
+                  >
+                    <ScanLine className="w-3.5 h-3.5 text-cyan-300" />
+                    <span>Upload Invoice</span>
+                  </button>
                 </div>
               </div>
 
@@ -1581,11 +1769,97 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
               </div>
             )}
 
+            {/* Fill NAJI Sales Manual Edit Conflict Confirmation */}
+            {pendingNajiManualConflicts !== null && (
+              <div className="px-4 sm:px-6 py-2.5 bg-amber-950/60 border-b border-amber-500/50 flex flex-wrap items-center justify-between gap-2 shrink-0 animate-in fade-in">
+                <div className="text-xs text-amber-200 flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span>
+                    <strong>{pendingNajiManualConflicts}</strong> row{pendingNajiManualConflicts === 1 ? ' already has' : 's already have'} a manually entered Sales Price. Preserve your manual edits or overwrite with NAJI catalog prices?
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingNajiManualConflicts(null)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRunFillNajiSales(false)}
+                    className="px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Preserve Manual Prices
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRunFillNajiSales(true)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Overwrite Manual Prices
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Fill NAJI Sales Completion Summary Banner */}
+            {najiSalesSummary && (
+              <div className="px-4 sm:px-6 py-2 bg-[#081520] border-b border-teal-500/40 flex flex-wrap items-center justify-between gap-2 shrink-0 animate-in fade-in">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                  <span className="inline-flex items-center gap-1.5 font-sans font-bold text-teal-300 mr-1">
+                    <Database className="w-3.5 h-3.5" />
+                    NAJI Sales Fill:
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-950/70 border border-emerald-700/50 text-emerald-300">
+                    Sales Prices Filled: <strong>{najiSalesSummary.filledCount}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-slate-300">
+                    Manual Prices Preserved: <strong>{najiSalesSummary.manualPreservedCount}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-amber-950/60 border border-amber-700/50 text-amber-200">
+                    Needs Confirmation: <strong>{najiSalesSummary.needsConfirmationCount}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-slate-400">
+                    No Previous Price: <strong>{najiSalesSummary.noPreviousPriceCount}</strong>
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-md border ${najiSalesSummary.lossWarningCount > 0 ? 'bg-rose-950/70 border-rose-500/50 text-rose-300 font-bold' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
+                    Loss Warnings: <strong>{najiSalesSummary.lossWarningCount}</strong>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNajiSalesSummary(null)}
+                  className="text-slate-400 hover:text-white text-[11px] px-1.5 py-0.5 cursor-pointer"
+                  aria-label="Dismiss NAJI Sales Summary"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {/* Main Spreadsheet Scroll Region (Desktop Sticky-Header Table + Mobile Cards) */}
             <div ref={tableScrollRef} className="flex-1 overflow-auto min-h-0 bg-[#070c18]/70">
               {/* DESKTOP / TABLET SPREADSHEET TABLE */}
-              <table className="hidden md:table w-full text-left border-collapse min-w-[1210px]">
+              <table className="hidden md:table w-full text-left border-collapse min-w-[1250px]">
                 <thead className="sticky top-0 z-20 bg-[#0c1425] border-b border-slate-700/80 shadow-sm">
+                  <tr className="bg-[#080f1d] border-b border-slate-800/80">
+                    <th colSpan={10} className="py-1 px-2" />
+                    <th className="py-1.5 px-1 text-center align-bottom">
+                      <button
+                        type="button"
+                        onClick={() => handleRunFillNajiSales()}
+                        disabled={isSubmitting || unsyncedRowIds.length === 0}
+                        title="Retrieve previously saved Sales Prices from NAJI HASSAN catalog"
+                        className="w-full inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white text-[10px] font-bold whitespace-nowrap shadow-sm shadow-teal-950/60 cursor-pointer transition-all"
+                      >
+                        <Database className="w-3 h-3 shrink-0" />
+                        <span>Fill NAJI Sales</span>
+                      </button>
+                    </th>
+                    <th colSpan={3} className="py-1 px-2" />
+                  </tr>
                   <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
                     <th className="py-2.5 px-2 w-9 text-center">
                       <input
@@ -1607,7 +1881,7 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                     <th className="py-2.5 px-2 w-[90px] text-right">Dirham (D)</th>
                     <th className="py-2.5 px-2 w-[90px] text-right">Yuan (¥)</th>
                     <th className="py-2.5 px-2 w-[92px] text-right">USD+ Cost</th>
-                    <th className="py-2.5 px-2 w-[92px] text-right">Sales $ *</th>
+                    <th className="py-2.5 px-2 w-[134px] text-right">Sales $ *</th>
                     <th className="py-2.5 px-2 w-[145px]">Company</th>
                     <th className="py-2.5 px-2 min-w-[155px]">Status</th>
                     <th className="py-2.5 px-2 w-[110px] text-center">Actions</th>
@@ -1618,15 +1892,23 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                     const row = ev.row;
                     const isSynced = row.syncState === 'synced_added' || row.syncState === 'synced_updated';
                     const isExpanded = expandedDraftIds.has(row.draftId);
-                    const effectiveRowCategory = row.cat || defaults.category;
+                    const searchCategoryScope =
+                      isAutoDetectMode && !row.overrides?.cat
+                        ? ''
+                        : (row.cat || defaults.category);
+                    const effectiveRowCategory = searchCategoryScope;
                     const showAutocomplete =
                       activeAutocompleteDraftId === row.draftId &&
                       row.name.trim().length >= 1 &&
                       !isSynced &&
                       !isSubmitting;
                     const suggestions = showAutocomplete
-                      ? searchCatalogSuggestions(row.name, parts, effectiveRowCategory, 10)
+                      ? searchCatalogSuggestions(row.name, parts, searchCategoryScope, isAutoDetectMode ? 15 : 10)
                       : [];
+                    const rowCatSuggestion =
+                      isAutoDetectMode && !row.cat.trim() && row.name.trim() && !isSynced
+                        ? suggestCategoryForProductName(row.name, categories, parts)
+                        : null;
 
                     const cellRingClass = (colIdx: number, baseFocusBorder: string) => {
                       const isAct = activeCell?.rowIdx === rowIdx && activeCell?.colIdx === colIdx;
@@ -1665,7 +1947,7 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                             {rowIdx + 1}
                           </td>
 
-                          {/* Product Name + Live Category-Scoped Autocomplete */}
+                          {/* Product Name + Live All-Category / Scoped Autocomplete */}
                           <td className="py-2 px-1.5 relative">
                             <input
                               type="text"
@@ -1694,7 +1976,19 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                               onChange={(e) => {
                                 if (isSynced || isSubmitting) return;
                                 const val = e.target.value;
-                                updateRowById(row.draftId, (r) => ({ ...r, name: val }));
+                                updateRowById(row.draftId, (r) => {
+                                  if (!isAutoDetectMode || r.overrides?.cat) {
+                                    return { ...r, name: val };
+                                  }
+                                  if (!val.trim()) {
+                                    return { ...r, name: val, cat: '', catSource: undefined };
+                                  }
+                                  const catSug = suggestCategoryForProductName(val, categories, parts);
+                                  if (catSug.status === 'suggested' && catSug.category) {
+                                    return { ...r, name: val, cat: catSug.category, catSource: 'auto' };
+                                  }
+                                  return { ...r, name: val, cat: '', catSource: undefined };
+                                });
                                 setActiveAutocompleteDraftId(row.draftId);
                                 setAutocompleteIdx(-1);
                                 setEditingCell({ rowIdx, colIdx: 0 });
@@ -1704,15 +1998,21 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                               className={`w-full bg-[#070c18] border rounded-lg px-2.5 py-1.5 text-xs text-white font-medium outline-none ${cellRingClass(0, 'focus:border-cyan-400')} ${isSynced ? 'opacity-60 cursor-not-allowed' : ''}`}
                             />
                             {showAutocomplete && suggestions.length > 0 && (
-                              <div className="absolute left-1.5 right-0 top-full mt-1 z-40 bg-[#0d1629] border border-cyan-500/60 rounded-xl shadow-2xl max-h-60 overflow-y-auto min-w-[360px]">
+                              <div className="absolute left-1.5 right-0 top-full mt-1 z-40 bg-[#0d1629] border border-cyan-500/60 rounded-xl shadow-2xl max-h-60 overflow-y-auto min-w-[390px]">
                                 <div className="px-2.5 py-1 bg-cyan-950/70 border-b border-cyan-800/50 text-[10px] font-bold text-cyan-300 uppercase flex items-center justify-between gap-2">
-                                  <span>Existing Matches in &ldquo;{effectiveRowCategory}&rdquo; ({suggestions.length})</span>
-                                  <span className="text-[9px] font-normal text-cyan-200/75">Select to load</span>
+                                  <span>
+                                    {effectiveRowCategory
+                                      ? `Existing Matches in "${effectiveRowCategory}" (${suggestions.length})`
+                                      : `Catalog Matches Across All Categories (${suggestions.length})`}
+                                  </span>
+                                  <span className="text-[9px] font-normal text-cyan-200/75">Select or ↑↓ + Enter</span>
                                 </div>
                                 {suggestions.map((sug, sIdx) => (
                                   <button
                                     key={sug.id}
                                     type="button"
+                                    data-autocomplete-draft={row.draftId}
+                                    data-autocomplete-idx={sIdx}
                                     onMouseDown={(e) => {
                                       e.preventDefault();
                                       selectSuggestionForRow(row.draftId, sug, rowIdx);
@@ -1725,11 +2025,15 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                                   >
                                     <div className="flex items-center justify-between gap-2">
                                       <span className="text-xs font-bold text-white truncate">{sug.name}</span>
-                                      <span className="text-[10px] font-mono text-cyan-300 shrink-0">{sug.id}</span>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200">
+                                          {sug.cat}
+                                        </span>
+                                        <span className="text-[10px] font-mono text-cyan-300">{sug.id}</span>
+                                      </div>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
-                                      <span className="text-slate-300">{sug.cat}</span>
-                                      <span>· {sug.companyName || 'No Company'}</span>
+                                      <span>{sug.companyName || 'No Company'}</span>
                                       <span>· {sug.shippingMethod === 'sea' ? '🚢 Sea' : '✈️ Air'}</span>
                                       <span>· {sug.origin || 'Dubai'}</span>
                                       <span className="text-cyan-300">· {sug.d} D</span>
@@ -1744,7 +2048,11 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                             {showAutocomplete && suggestions.length === 0 && !ev.matchedExisting && (
                               <div className="absolute left-1.5 right-0 top-full mt-1 z-40 bg-[#0d1629] border border-emerald-500/40 rounded-xl shadow-xl px-2.5 py-1.5 text-[11px] text-emerald-300 flex items-center gap-1.5 min-w-[260px]">
                                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                                <span>New Product — No existing match in &ldquo;{effectiveRowCategory}&rdquo;</span>
+                                <span>
+                                  {effectiveRowCategory
+                                    ? `New Product — No existing match in "${effectiveRowCategory}"`
+                                    : 'New Product — No existing match across catalog'}
+                                </span>
                               </div>
                             )}
                             {ev.sameNameOtherVariants.length > 0 && !ev.matchedExisting && (
@@ -1805,13 +2113,19 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                                 updateRowById(row.draftId, (r) => ({
                                   ...r,
                                   cat: val,
-                                  overrides: { ...(r.overrides || {}), cat: true }
+                                  catSource: val ? 'manual' : undefined,
+                                  overrides: { ...(r.overrides || {}), cat: val !== '' }
                                 }));
                                 setEditingCell(null);
                               }}
                               onKeyDown={(e) => handleCellKeyDown(e, rowIdx, 2, ev, suggestions)}
-                              className={`w-full bg-[#070c18] border rounded-lg px-2 py-1.5 text-xs text-white outline-none ${cellRingClass(2, 'focus:border-cyan-400')} ${isSynced ? 'opacity-60 pointer-events-none' : ''}`}
+                              className={`w-full bg-[#070c18] border rounded-lg px-2 py-1.5 text-xs outline-none ${
+                                !row.cat && row.name.trim() ? 'text-amber-300 border-amber-500/60' : 'text-white'
+                              } ${cellRingClass(2, 'focus:border-cyan-400')} ${isSynced ? 'opacity-60 pointer-events-none' : ''}`}
                             >
+                              {(isAutoDetectMode || !row.cat) && (
+                                <option value="">-- Select Category --</option>
+                              )}
                               {categories.map((c) => (
                                 <option key={c} value={c}>{c}</option>
                               ))}
@@ -1819,6 +2133,56 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                                 <option value={row.cat}>{row.cat}</option>
                               )}
                             </select>
+                            {isAutoDetectMode && !isSynced && row.cat && row.catSource === 'catalog' && (
+                              <div className="mt-0.5 text-[10px] text-cyan-300 font-medium">
+                                ✓ From catalog
+                              </div>
+                            )}
+                            {isAutoDetectMode && !isSynced && row.cat && row.catSource === 'auto' && (
+                              <div className="mt-0.5 flex items-center justify-between gap-1 text-[10px]">
+                                <span className="text-teal-300 font-medium">✨ Suggested</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateRowById(row.draftId, (r) => ({
+                                      ...r,
+                                      catSource: 'manual',
+                                      overrides: { ...(r.overrides || {}), cat: true }
+                                    }))
+                                  }
+                                  className="text-cyan-300 hover:text-white underline cursor-pointer"
+                                >
+                                  Confirm
+                                </button>
+                              </div>
+                            )}
+                            {rowCatSuggestion && !isSynced && (
+                              <div className="mt-1 space-y-1">
+                                {rowCatSuggestion.candidates.length > 0 ? (
+                                  <div className="flex flex-wrap gap-1">
+                                    {rowCatSuggestion.candidates.slice(0, 3).map((cand) => (
+                                      <button
+                                        key={cand}
+                                        type="button"
+                                        onClick={() =>
+                                          updateRowById(row.draftId, (r) => ({
+                                            ...r,
+                                            cat: cand,
+                                            catSource: 'manual',
+                                            overrides: { ...(r.overrides || {}), cat: true }
+                                          }))
+                                        }
+                                        className="px-1.5 py-0.5 rounded bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-600/50 text-[9px] text-cyan-200 cursor-pointer"
+                                      >
+                                        {cand}
+                                      </button>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] text-amber-300">Select category</div>
+                                )}
+                              </div>
+                            )}
                           </td>
 
                           {/* Origin */}
@@ -1981,34 +2345,80 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
 
                           {/* Sales Price */}
                           <td className="py-2 px-1.5">
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              readOnly={isSynced || isSubmitting}
-                              aria-readonly={isSynced || isSubmitting}
-                              data-bulk-row={rowIdx}
-                              data-bulk-col={8}
-                              value={row.salesPriceInput}
-                              onFocus={() => setActiveCell({ rowIdx, colIdx: 8 })}
-                              onMouseDown={() => {
-                                if (!isSynced && !isSubmitting) {
-                                  setActiveCell({ rowIdx, colIdx: 8 });
-                                  setEditingCell({ rowIdx, colIdx: 8 });
-                                }
-                              }}
-                              onChange={(e) => {
-                                if (isSynced || isSubmitting) return;
-                                const val = e.target.value;
-                                updateRowById(row.draftId, (r) => ({
-                                  ...recalculateBulkRowFields(r, 'salesPrice', val, pricingCtx),
-                                  overrides: { ...(r.overrides || {}), salesPrice: val.trim() !== '' }
-                                }));
-                              }}
-                              onKeyDown={(e) => handleCellKeyDown(e, rowIdx, 8, ev, suggestions)}
-                              placeholder="0.00"
-                              className={`w-full bg-[#070c18] border rounded-lg px-2 py-1.5 text-xs font-mono text-right text-violet-300 outline-none ${cellRingClass(8, 'focus:border-violet-400')} ${isSynced ? 'opacity-60 cursor-not-allowed' : ''}`}
-                            />
+                            {(() => {
+                              const fb = najiSalesFeedback[row.draftId];
+                              const lossInfo = getRowLossWarning(ev.usdNum, row.salesPriceInput);
+                              return (
+                                <div>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    readOnly={isSynced || isSubmitting}
+                                    aria-readonly={isSynced || isSubmitting}
+                                    data-bulk-row={rowIdx}
+                                    data-bulk-col={8}
+                                    value={row.salesPriceInput}
+                                    onFocus={() => setActiveCell({ rowIdx, colIdx: 8 })}
+                                    onMouseDown={() => {
+                                      if (!isSynced && !isSubmitting) {
+                                        setActiveCell({ rowIdx, colIdx: 8 });
+                                        setEditingCell({ rowIdx, colIdx: 8 });
+                                      }
+                                    }}
+                                    onChange={(e) => {
+                                      if (isSynced || isSubmitting) return;
+                                      handleRowSalesInputChange(row.draftId, e.target.value);
+                                    }}
+                                    onKeyDown={(e) => handleCellKeyDown(e, rowIdx, 8, ev, suggestions)}
+                                    placeholder="0.00"
+                                    className={`w-full bg-[#070c18] border rounded-lg px-2 py-1.5 text-xs font-mono text-right outline-none ${
+                                      lossInfo.isLoss && !isSynced
+                                        ? 'border-rose-500/80 text-rose-300 focus:border-rose-400'
+                                        : `text-violet-300 ${cellRingClass(8, 'focus:border-violet-400')}`
+                                    } ${isSynced ? 'opacity-60 cursor-not-allowed' : ''}`}
+                                  />
+                                  {!isSynced && lossInfo.isLoss && (
+                                    <div className="mt-1 flex justify-end">
+                                      <span
+                                        title={`Sales Price is $${lossInfo.lossAmount.toFixed(2)} below USD+ Cost ($${ev.usdNum.toFixed(2)})`}
+                                        className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[10px] font-bold font-mono whitespace-nowrap"
+                                      >
+                                        Loss -${lossInfo.lossAmount.toFixed(2)}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {!isSynced && fb?.status === 'no_previous_price' && row.salesPriceInput.trim() === '' && (
+                                    <div className="mt-1 text-right text-[10px] text-amber-300/90 leading-tight">
+                                      No Previous Sales Price
+                                    </div>
+                                  )}
+                                  {!isSynced && fb?.status === 'manual_preserved' && (
+                                    <div className="mt-1 text-right text-[10px] text-slate-400 leading-tight">
+                                      Manual kept
+                                    </div>
+                                  )}
+                                  {!isSynced && fb?.status === 'needs_confirmation' && fb.candidates.length > 0 && (
+                                    <div className="mt-1 space-y-1">
+                                      {fb.candidates.slice(0, 3).map((sug) => (
+                                        <button
+                                          key={`${sug.partId}-${sug.salesPrice}`}
+                                          type="button"
+                                          title={`${sug.partName} · ${sug.companyName || 'Catalog'} (${sug.shippingMethod})`}
+                                          onClick={() => handleConfirmNajiSuggestion(row.draftId, sug)}
+                                          className="w-full text-right px-1.5 py-0.5 rounded bg-teal-950/80 hover:bg-teal-800/70 border border-teal-600/50 text-teal-200 text-[10px] font-mono leading-tight cursor-pointer transition-colors"
+                                        >
+                                          <span className="font-bold">Use ${sug.salesPrice.toFixed(2)}</span>
+                                          <span className="block text-[9px] text-teal-300/80 truncate">
+                                            {sug.companyName || 'Catalog'} · {sug.shippingMethod === 'sea' ? 'Sea' : 'Air'}
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           {/* Company */}
@@ -2176,18 +2586,37 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
 
               {/* MOBILE / SMALL TABLET RESPONSIVE INVOICE CARDS */}
               <div className="md:hidden p-3 space-y-3">
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => handleRunFillNajiSales()}
+                    disabled={isSubmitting || unsyncedRowIds.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white text-xs font-bold shadow-sm shadow-teal-950/50 cursor-pointer"
+                  >
+                    <Database className="w-3.5 h-3.5" />
+                    <span>Fill NAJI Sales</span>
+                  </button>
+                </div>
                 {evaluated.map((ev, rowIdx) => {
                   const row = ev.row;
                   const isSynced = row.syncState === 'synced_added' || row.syncState === 'synced_updated';
-                  const effectiveRowCategory = row.cat || defaults.category;
+                  const searchCategoryScope =
+                    isAutoDetectMode && !row.overrides?.cat
+                      ? ''
+                      : (row.cat || defaults.category);
+                  const effectiveRowCategory = searchCategoryScope;
                   const showMobileAutocomplete =
                     activeAutocompleteDraftId === row.draftId &&
                     row.name.trim().length >= 1 &&
                     !isSynced &&
                     !isSubmitting;
                   const suggestions = showMobileAutocomplete
-                    ? searchCatalogSuggestions(row.name, parts, effectiveRowCategory, 6)
+                    ? searchCatalogSuggestions(row.name, parts, searchCategoryScope, isAutoDetectMode ? 10 : 6)
                     : [];
+                  const mobileCatSuggestion =
+                    isAutoDetectMode && !row.cat.trim() && row.name.trim() && !isSynced
+                      ? suggestCategoryForProductName(row.name, categories, parts)
+                      : null;
                   return (
                     <div
                       key={row.draftId}
@@ -2247,16 +2676,30 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                           onBlur={() => setTimeout(() => setActiveAutocompleteDraftId((cur) => (cur === row.draftId ? null : cur)), 160)}
                           onChange={(e) => {
                             const val = e.target.value;
-                            updateRowById(row.draftId, (r) => ({ ...r, name: val }));
+                            updateRowById(row.draftId, (r) => {
+                              if (!isAutoDetectMode || r.overrides?.cat) {
+                                return { ...r, name: val };
+                              }
+                              if (!val.trim()) {
+                                return { ...r, name: val, cat: '', catSource: undefined };
+                              }
+                              const catSug = suggestCategoryForProductName(val, categories, parts);
+                              if (catSug.status === 'suggested' && catSug.category) {
+                                return { ...r, name: val, cat: catSug.category, catSource: 'auto' };
+                              }
+                              return { ...r, name: val, cat: '', catSource: undefined };
+                            });
                             setActiveAutocompleteDraftId(row.draftId);
                           }}
                           placeholder="Type model / spare part..."
                           className="w-full bg-[#070c18] border border-slate-700 focus:border-cyan-400 rounded-xl px-3 py-2 text-sm text-white outline-none"
                         />
                         {showMobileAutocomplete && suggestions.length > 0 && (
-                          <div className="absolute left-0 right-0 top-full mt-1 z-40 bg-[#0d1629] border border-cyan-500/60 rounded-xl shadow-2xl max-h-52 overflow-y-auto">
+                          <div className="absolute left-0 right-0 top-full mt-1 z-40 bg-[#0d1629] border border-cyan-500/60 rounded-xl shadow-2xl max-h-56 overflow-y-auto">
                             <div className="px-2.5 py-1 bg-cyan-950/70 border-b border-cyan-800/50 text-[10px] font-bold text-cyan-300 uppercase">
-                              Matches in &ldquo;{effectiveRowCategory}&rdquo;
+                              {effectiveRowCategory
+                                ? `Matches in "${effectiveRowCategory}"`
+                                : `Catalog Matches Across All Categories (${suggestions.length})`}
                             </div>
                             {suggestions.map((sug) => (
                               <button
@@ -2266,11 +2709,16 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                                   e.preventDefault();
                                   selectSuggestionForRow(row.draftId, sug);
                                 }}
-                                className="w-full text-left px-3 py-2 hover:bg-cyan-500/15 border-b border-slate-800/70 text-xs"
+                                className="w-full text-left px-3 py-2 hover:bg-cyan-500/15 border-b border-slate-800/70 text-xs space-y-0.5"
                               >
-                                <div className="font-bold text-white">{sug.name}</div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-white truncate">{sug.name}</span>
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 shrink-0">
+                                    {sug.cat}
+                                  </span>
+                                </div>
                                 <div className="text-[10px] font-mono text-slate-400">
-                                  {sug.id} · {sug.companyName || 'No Company'} · {sug.d} D · Sale ${sug.salesPrice}
+                                  {sug.id} · {sug.companyName || 'No Company'} · {sug.shippingMethod === 'sea' ? 'Sea' : 'Air'} · {sug.d} D {sug.yuan ? `· ¥${sug.yuan} ` : ''}· USD+ ${sug.usd} · Sale ${sug.salesPrice}
                                 </div>
                               </button>
                             ))}
@@ -2278,7 +2726,8 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                         )}
                         {showMobileAutocomplete && suggestions.length === 0 && !ev.matchedExisting && (
                           <div className="mt-1 text-[11px] text-emerald-300 flex items-center gap-1">
-                            <Sparkles className="w-3 h-3" /> New Product in &ldquo;{effectiveRowCategory}&rdquo;
+                            <Sparkles className="w-3 h-3" />{' '}
+                            {effectiveRowCategory ? `New Product in "${effectiveRowCategory}"` : 'New Product — Select or confirm category'}
                           </div>
                         )}
                       </div>
@@ -2294,13 +2743,62 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                               updateRowById(row.draftId, (r) => ({
                                 ...r,
                                 cat: val,
-                                overrides: { ...(r.overrides || {}), cat: true }
+                                catSource: val ? 'manual' : undefined,
+                                overrides: { ...(r.overrides || {}), cat: val !== '' }
                               }));
                             }}
                             className="w-full bg-[#070c18] border border-slate-700 rounded-xl px-2 py-2 text-xs text-white outline-none"
                           >
+                            {(isAutoDetectMode || !row.cat) && (
+                              <option value="">-- Select Category --</option>
+                            )}
                             {categories.map((c) => <option key={c} value={c}>{c}</option>)}
+                            {!categories.includes(row.cat) && row.cat && (
+                              <option value={row.cat}>{row.cat}</option>
+                            )}
                           </select>
+                          {isAutoDetectMode && !isSynced && row.cat && row.catSource === 'catalog' && (
+                            <div className="mt-0.5 text-[10px] text-cyan-300">✓ From catalog</div>
+                          )}
+                          {isAutoDetectMode && !isSynced && row.cat && row.catSource === 'auto' && (
+                            <div className="mt-0.5 flex items-center justify-between text-[10px]">
+                              <span className="text-teal-300">✨ Suggested</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateRowById(row.draftId, (r) => ({
+                                    ...r,
+                                    catSource: 'manual',
+                                    overrides: { ...(r.overrides || {}), cat: true }
+                                  }))
+                                }
+                                className="text-cyan-300 underline"
+                              >
+                                Confirm
+                              </button>
+                            </div>
+                          )}
+                          {mobileCatSuggestion && mobileCatSuggestion.candidates.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {mobileCatSuggestion.candidates.slice(0, 3).map((cand) => (
+                                <button
+                                  key={cand}
+                                  type="button"
+                                  onClick={() =>
+                                    updateRowById(row.draftId, (r) => ({
+                                      ...r,
+                                      cat: cand,
+                                      catSource: 'manual',
+                                      overrides: { ...(r.overrides || {}), cat: true }
+                                    }))
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-cyan-950/80 border border-cyan-600/50 text-[9px] text-cyan-200"
+                                >
+                                  {cand}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                         <div>
                           <label className="block text-[10px] text-slate-400 uppercase mb-1">Company</label>
@@ -2425,17 +2923,43 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
                             step="0.01"
                             disabled={isSynced || isSubmitting}
                             value={row.salesPriceInput}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              updateRowById(row.draftId, (r) => ({
-                                ...recalculateBulkRowFields(r, 'salesPrice', val, pricingCtx),
-                                overrides: { ...(r.overrides || {}), salesPrice: val.trim() !== '' }
-                              }));
-                            }}
+                            onChange={(e) => handleRowSalesInputChange(row.draftId, e.target.value)}
                             className="w-full bg-[#070c18] border border-slate-700 rounded-xl px-2 py-1.5 text-xs font-mono text-violet-300 outline-none"
                           />
                         </div>
                       </div>
+                      {(() => {
+                        const fb = najiSalesFeedback[row.draftId];
+                        const lossInfo = getRowLossWarning(ev.usdNum, row.salesPriceInput);
+                        if (isSynced) return null;
+                        if (!lossInfo.isLoss && !fb) return null;
+                        return (
+                          <div className="space-y-1">
+                            {lossInfo.isLoss && (
+                              <div className="inline-flex items-center px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[10px] font-bold font-mono">
+                                Loss -${lossInfo.lossAmount.toFixed(2)} (Sales below USD+ ${ev.usdNum.toFixed(2)})
+                              </div>
+                            )}
+                            {fb?.status === 'no_previous_price' && row.salesPriceInput.trim() === '' && (
+                              <div className="text-[10px] text-amber-300">No Previous Sales Price</div>
+                            )}
+                            {fb?.status === 'needs_confirmation' && fb.candidates.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {fb.candidates.slice(0, 3).map((sug) => (
+                                  <button
+                                    key={`mob-${sug.partId}-${sug.salesPrice}`}
+                                    type="button"
+                                    onClick={() => handleConfirmNajiSuggestion(row.draftId, sug)}
+                                    className="px-2 py-1 rounded-lg bg-teal-950/80 border border-teal-600/50 text-teal-200 text-[10px] font-mono cursor-pointer"
+                                  >
+                                    Use ${sug.salesPrice.toFixed(2)} ({sug.companyName || 'Catalog'} · {sug.shippingMethod === 'sea' ? 'Sea' : 'Air'})
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {ev.validationErrors.length > 0 && (
                         <div className="text-[11px] text-rose-300">{ev.validationErrors.join(' · ')}</div>
@@ -2771,6 +3295,33 @@ export const BulkAddPartsModal: React.FC<BulkAddPartsModalProps> = ({
             </div>
           </div>
         )}
+
+        <InvoiceScannerModal
+          isOpen={showInvoiceScanner}
+          onClose={() => setShowInvoiceScanner(false)}
+          parts={parts}
+          categories={categories}
+          availableCompanies={availableCompanies}
+          defaults={defaults}
+          existingDraftRows={rows}
+          pricingCtx={pricingCtx}
+          onImportRows={(importedRows, skippedCount, duplicateCount) => {
+            setRows((prev) => {
+              const preserved = prev.filter((r) => !isBulkDraftRowEmpty(r));
+              const next = [...preserved, ...importedRows];
+              return next.length > 0 ? next : prev;
+            });
+            setStep('edit');
+            const skipInfo =
+              skippedCount > 0 || duplicateCount > 0
+                ? ` (${skippedCount} skipped)`
+                : '';
+            setPasteNotice(
+              `Imported ${importedRows.length} product${importedRows.length === 1 ? '' : 's'} from scanned invoice${skipInfo}.`
+            );
+            setTimeout(() => setPasteNotice(null), 6000);
+          }}
+        />
     </div>
   );
 

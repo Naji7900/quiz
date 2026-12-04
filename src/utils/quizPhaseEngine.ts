@@ -1,5 +1,6 @@
 import { SparePartItem, CompatItem, ChangeItem, PriceChangeRecord } from '../data/initialData';
 import type { QuizProgressRecord } from '../services/googleSheetsService';
+import { shuffleArray } from './productUtils';
 
 export type QuizMode =
   | 'mcq'
@@ -14,7 +15,8 @@ export type QuizMode =
   | 'pricetracker'
   | 'series';
 
-export type PricePracticeTarget = 'all' | 'dirham' | 'costUsd' | 'salesPrice';
+export type PricePracticeTarget = 'all' | 'dirham' | 'yuan' | 'costUsd' | 'salesPrice';
+export type QuizPriceKind = 'D' | 'yuan' | 'costUsd' | 'salesPrice';
 
 export interface QuestionItem {
   id: string;
@@ -427,6 +429,7 @@ function hydrateQuestion(
   compatList: CompatItem[],
   priceChanges: PriceChangeRecord[]
 ): QuestionItem {
+  const parsedSnapYuan = snap.pk === 'yuan' ? (parsePositivePrice(snap.c) ?? 0) : 0;
   const matchedPart =
     parts.find((p) => p.id === snap.id || p.name.toLowerCase() === snap.t.toLowerCase()) ||
     ({
@@ -435,7 +438,7 @@ function hydrateQuestion(
       name: snap.t,
       d: snap.a3?.d ?? 0,
       usd: snap.a3?.usd ?? 0,
-      yuan: 0,
+      yuan: parsedSnapYuan,
       salesPrice: snap.a3?.salesPrice ?? 0,
       salesPriceD: 0,
       expense: 0,
@@ -461,8 +464,9 @@ function hydrateQuestion(
     const dVal = snap.a3?.d ?? matchedPart.d ?? 0;
     const usdVal = snap.a3?.usd ?? matchedPart.usd ?? 0;
     const salesVal = snap.a3?.salesPrice ?? matchedPart.salesPrice ?? 0;
-    const yuanVal = typeof matchedPart.yuan === 'number' ? matchedPart.yuan : 0;
-    breakdownStr = `Price D: ${dVal.toFixed(1)} D · USD+: $${usdVal.toFixed(1)} · Yuan: ¥${yuanVal.toFixed(1)} · Sales $: $${salesVal.toFixed(1)}`;
+    const yuanVal = parsePositivePrice(matchedPart.yuan) ?? (snap.pk === 'yuan' ? parsePositivePrice(snap.c) : null);
+    const yuanText = yuanVal !== null ? `¥${fmtQuizYuan(yuanVal)}` : '—';
+    breakdownStr = `Price D: ${dVal.toFixed(1)} D · USD+: $${usdVal.toFixed(1)} · Yuan: ${yuanText} · Sales $: $${salesVal.toFixed(1)}`;
   }
 
   return {
@@ -687,3 +691,700 @@ export function deserializeProgressRecordToPhasedSession(
     return null;
   }
 }
+
+// ============================================================================
+// YUAN & ALL-4 MIXED QUIZ ENGINE HELPERS
+// ============================================================================
+
+export function parsePositivePrice(val: unknown): number | null {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+    return null;
+  }
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val > 0 ? val : null;
+  }
+  if (typeof val === 'string') {
+    const cleaned = val.trim().replace(/[¥$AEDd,\s]/gi, '');
+    if (!cleaned || !/^-?\d+(\.\d+)?$/.test(cleaned)) return null;
+    const n = Number(cleaned);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+export function fmtQuizPrice(num: number): string {
+  const n = Number(num);
+  if (!Number.isFinite(n)) return '0.0';
+  const r = Math.round(n * 10) / 10;
+  return r === 0 && n !== 0 ? n.toFixed(2) : r.toFixed(1);
+}
+
+export function fmtQuizYuan(num: number): string {
+  const n = Number(num);
+  if (!Number.isFinite(n) || n < 0) return '0.00';
+  return n.toFixed(2);
+}
+
+export function hasValidYuanPrice(part: Partial<SparePartItem> | null | undefined): boolean {
+  return parsePositivePrice(part?.yuan) !== null;
+}
+
+export function getValidPriceKindsForPart(
+  part: Partial<SparePartItem> | null | undefined
+): QuizPriceKind[] {
+  if (!part) return [];
+  const kinds: QuizPriceKind[] = [];
+  if (parsePositivePrice(part.d) !== null) kinds.push('D');
+  if (parsePositivePrice(part.yuan) !== null) kinds.push('yuan');
+  if (parsePositivePrice(part.usd) !== null) kinds.push('costUsd');
+  if (parsePositivePrice(part.salesPrice) !== null) kinds.push('salesPrice');
+  return kinds;
+}
+
+export function getPartTargetPriceLabel(
+  item: SparePartItem,
+  target: QuizPriceKind | 'allThree'
+): string {
+  if (target === 'D') return `${fmtQuizPrice(item.d)} D`;
+  if (target === 'costUsd') return `$${fmtQuizPrice(item.usd)}`;
+  if (target === 'yuan') {
+    const yuanVal = parsePositivePrice(item.yuan);
+    return `¥${fmtQuizYuan(yuanVal ?? 0)}`;
+  }
+  if (target === 'allThree') {
+    return `${fmtQuizPrice(item.d)} D · $${fmtQuizPrice(item.usd)} · $${fmtQuizPrice(item.salesPrice)}`;
+  }
+  return `$${fmtQuizPrice(item.salesPrice)}`;
+}
+
+export function getPartBreakdownStr(item: SparePartItem): string {
+  const yuanVal = parsePositivePrice(item.yuan);
+  const yuanText = yuanVal !== null ? `¥${fmtQuizYuan(yuanVal)}` : '—';
+  return `Price D: ${fmtQuizPrice(item.d)} D · USD+: $${fmtQuizPrice(item.usd)} · Yuan: ${yuanText} · Sales $: $${fmtQuizPrice(item.salesPrice)}`;
+}
+
+export function getPriceTrackerItemValues(item: PriceChangeRecord, matchedPart?: SparePartItem) {
+  const isYuanRecord = item.priceField === 'yuan' || item.currency === 'CNY';
+  const isUsdRecord = item.priceField === 'usd' || item.priceField === 'salesPrice' || item.currency === 'USD';
+
+  const newYuan = isYuanRecord
+    ? (parsePositivePrice(item.newValue) ?? parsePositivePrice(item.newD) ?? parsePositivePrice(matchedPart?.yuan))
+    : parsePositivePrice(matchedPart?.yuan);
+
+  const oldYuan = isYuanRecord
+    ? (parsePositivePrice(item.oldValue) ?? parsePositivePrice(item.oldD) ?? 0)
+    : 0;
+
+  const newD = (!isYuanRecord && !isUsdRecord)
+    ? (parsePositivePrice(item.newD) ?? parsePositivePrice(matchedPart?.d))
+    : parsePositivePrice(matchedPart?.d);
+
+  const newUsd = item.priceField === 'usd'
+    ? (parsePositivePrice(item.newValue) ?? parsePositivePrice(item.newUsd) ?? parsePositivePrice(matchedPart?.usd))
+    : (parsePositivePrice(item.newUsd) ?? parsePositivePrice(matchedPart?.usd));
+
+  const computedSales = item.priceField === 'salesPrice'
+    ? (parsePositivePrice(item.newValue) ?? parsePositivePrice(matchedPart?.salesPrice))
+    : (parsePositivePrice(matchedPart?.salesPrice) ?? (item.newUsd > 0 ? Number((item.newUsd * 1.3).toFixed(1)) : null));
+
+  return { isYuanRecord, isUsdRecord, oldYuan, newYuan, newD, newUsd, computedSales };
+}
+
+export function getPriceTrackerValidKinds(
+  item: PriceChangeRecord,
+  matchedPart?: SparePartItem
+): QuizPriceKind[] {
+  const vals = getPriceTrackerItemValues(item, matchedPart);
+  const kinds: QuizPriceKind[] = [];
+  if (vals.newD !== null) kinds.push('D');
+  if (vals.newYuan !== null) kinds.push('yuan');
+  if (vals.newUsd !== null) kinds.push('costUsd');
+  if (vals.computedSales !== null) kinds.push('salesPrice');
+  return kinds;
+}
+
+export interface BuildQuizPoolParams {
+  specialChallenge: 'catalog' | 'series' | 'compat' | 'pricetracker';
+  mode: QuizMode;
+  pricePracticeTarget: PricePracticeTarget;
+  parts: SparePartItem[];
+  compatList: CompatItem[];
+  changesList: ChangeItem[];
+  priceChanges: PriceChangeRecord[];
+  priceTrackerQuizFilter: 'all' | 'new' | 'increase' | 'decrease';
+  selectedSeriesModel: string;
+  availablePhoneModels: string[];
+  phoneModelsMap: Record<string, SparePartItem[]>;
+  selMode: 'random' | 'range' | 'custom';
+  selectedCats: string[];
+  customPickedIds: Set<string>;
+  sortOrder: 'cheap' | 'expensive' | 'az';
+  startRank: number;
+  questionCount: number;
+  shuffleOrder: boolean;
+  randomFn?: () => number;
+}
+
+export function getAvailableQuizPoolCount(params: BuildQuizPoolParams): number {
+  const {
+    specialChallenge,
+    mode,
+    pricePracticeTarget,
+    parts,
+    compatList,
+    changesList,
+    priceChanges,
+    priceTrackerQuizFilter,
+    selectedSeriesModel,
+    availablePhoneModels,
+    phoneModelsMap,
+    selMode,
+    selectedCats,
+    customPickedIds
+  } = params;
+
+  if (specialChallenge === 'compat') return compatList.length;
+
+  if (specialChallenge === 'pricetracker') {
+    const hasRealChanges = Array.isArray(priceChanges) && priceChanges.length > 0;
+    if (!hasRealChanges) {
+      const synthBase = pricePracticeTarget === 'yuan'
+        ? parts.filter(hasValidYuanPrice)
+        : pricePracticeTarget === 'all'
+        ? parts.filter(p => getValidPriceKindsForPart(p).length > 0)
+        : parts;
+      return synthBase.slice(0, 30).length;
+    }
+    const filteredByType = priceTrackerQuizFilter !== 'all'
+      ? priceChanges.filter(c => c.type === priceTrackerQuizFilter)
+      : priceChanges;
+    if (pricePracticeTarget === 'yuan') {
+      return filteredByType.filter(item => {
+        const matchedPart = parts.find(p => p.name.toLowerCase() === item.name.toLowerCase());
+        return getPriceTrackerItemValues(item, matchedPart).newYuan !== null;
+      }).length;
+    }
+    if (pricePracticeTarget === 'all') {
+      return filteredByType.filter(item => {
+        const matchedPart = parts.find(p => p.name.toLowerCase() === item.name.toLowerCase());
+        return getPriceTrackerValidKinds(item, matchedPart).length > 0;
+      }).length;
+    }
+    return filteredByType.length;
+  }
+
+  if (specialChallenge === 'series') {
+    const models = selectedSeriesModel && selectedSeriesModel !== '__all__'
+      ? [selectedSeriesModel]
+      : availablePhoneModels;
+    return models.reduce((sum, m) => {
+      const mParts = phoneModelsMap[m] || [];
+      if (pricePracticeTarget === 'yuan') return sum + mParts.filter(hasValidYuanPrice).length;
+      if (pricePracticeTarget === 'all') return sum + mParts.filter(p => getValidPriceKindsForPart(p).length > 0).length;
+      return sum + mParts.length;
+    }, 0);
+  }
+
+  if (mode === 'changes') {
+    const partsMap = new Map(parts.map(p => [p.name, p]));
+    return changesList.filter(c => {
+      if (!(/LCD/i.test(c.cat) || /LCD/i.test(c.name))) return false;
+      const actual = partsMap.get(c.name);
+      if (!actual) return false;
+      if (pricePracticeTarget === 'yuan') return hasValidYuanPrice(actual);
+      if (pricePracticeTarget === 'all') return getValidPriceKindsForPart(actual).length > 0;
+      return true;
+    }).length;
+  }
+
+  let base = selMode === 'custom'
+    ? parts.filter(p => customPickedIds.has(p.id))
+    : selectedCats.length > 0
+    ? parts.filter(p => selectedCats.includes(p.cat))
+    : parts;
+
+  if (pricePracticeTarget === 'yuan') {
+    base = base.filter(hasValidYuanPrice);
+  } else if (pricePracticeTarget === 'all') {
+    base = base.filter(p => getValidPriceKindsForPart(p).length > 0);
+  }
+
+  return base.length;
+}
+
+export function buildQuizQuestionPool(params: BuildQuizPoolParams): QuestionItem[] {
+  const {
+    specialChallenge,
+    mode,
+    pricePracticeTarget,
+    parts,
+    compatList,
+    changesList,
+    priceChanges,
+    priceTrackerQuizFilter,
+    selectedSeriesModel,
+    availablePhoneModels,
+    phoneModelsMap,
+    selMode,
+    selectedCats,
+    customPickedIds,
+    sortOrder,
+    startRank,
+    questionCount,
+    shuffleOrder
+  } = params;
+  const rand = params.randomFn || Math.random;
+  const pickAssignedMode = () => (['mcq', 'type', 'truefalse'] as const)[Math.floor(rand() * 3)];
+
+  // 1. Compatibility Mode (preserved unchanged)
+  if (specialChallenge === 'compat') {
+    return compatList.map(c => ({
+      id: c.id,
+      title: c.lcd,
+      subtitle: 'Compatible Screen Model',
+      correctVal: c.fits,
+      priceKind: 'D',
+      rawItem: c,
+      breakdownStr: `Cross-compatible with: ${c.fits}`,
+      assignedMode: pickAssignedMode()
+    }));
+  }
+
+  // 2. Price Tracker Quiz Mode (Respects Step 1 Price choice including Yuan & All 4 Mixed)
+  if (specialChallenge === 'pricetracker') {
+    let trackerList = (priceChanges && priceChanges.length > 0) ? priceChanges : [];
+    if (trackerList.length === 0) {
+      const synthSource = pricePracticeTarget === 'yuan'
+        ? parts.filter(hasValidYuanPrice)
+        : pricePracticeTarget === 'all'
+        ? parts.filter(p => getValidPriceKindsForPart(p).length > 0)
+        : parts;
+      trackerList = synthSource.slice(0, 30).map((p, i) => {
+        const type: 'new' | 'increase' | 'decrease' = (i % 3 === 0 ? 'increase' : (i % 3 === 1 ? 'decrease' : 'new'));
+        const oldD = type === 'new' ? 0 : (type === 'increase' ? Number((p.d * 0.85).toFixed(1)) : Number((p.d * 1.15).toFixed(1)));
+        const deltaD = Math.round((p.d - oldD) * 10) / 10;
+        return {
+          id: `pc-${p.id}`,
+          name: p.name,
+          cat: p.cat,
+          oldD,
+          newD: p.d,
+          oldUsd: Number((oldD / 3.67).toFixed(2)),
+          newUsd: p.usd,
+          type,
+          deltaD,
+          percentage: oldD > 0 ? Math.round(((p.d - oldD) / oldD) * 100) : 100,
+          date: new Date().toISOString().split('T')[0],
+          note: 'Tracked product change'
+        };
+      });
+    }
+
+    if (priceTrackerQuizFilter !== 'all') {
+      trackerList = trackerList.filter(c => c.type === priceTrackerQuizFilter);
+    }
+
+    const result: QuestionItem[] = [];
+    for (const item of trackerList) {
+      const matchedPart = parts.find(p => p.name.toLowerCase() === item.name.toLowerCase());
+      const vals = getPriceTrackerItemValues(item, matchedPart);
+
+      let targetKind: QuizPriceKind = 'D';
+      if (pricePracticeTarget === 'yuan') {
+        if (vals.newYuan === null) continue; // Exclude records without Yuan data
+        targetKind = 'yuan';
+      } else if (pricePracticeTarget === 'all') {
+        const validKinds = getPriceTrackerValidKinds(item, matchedPart);
+        if (validKinds.length === 0) continue;
+        targetKind = validKinds[Math.floor(rand() * validKinds.length)];
+      } else if (pricePracticeTarget === 'dirham') {
+        targetKind = 'D';
+      } else if (pricePracticeTarget === 'costUsd') {
+        targetKind = 'costUsd';
+      } else {
+        targetKind = 'salesPrice';
+      }
+
+      const typeLabel =
+        item.type === 'new' ? 'NEW PRODUCT ARRIVAL' :
+        item.type === 'increase' ? 'PRICE INCREASE' : 'PRICE DECREASE';
+
+      const oldInfo = item.type === 'new'
+        ? `Category: ${item.cat} · Newly Added`
+        : vals.isYuanRecord
+        ? `Old Price was: ¥${fmtQuizYuan(vals.oldYuan)}`
+        : `Old Price was: ${fmtQuizPrice(item.oldD)} D ($${fmtQuizPrice(item.oldUsd)})`;
+
+      const effD = vals.newD ?? item.newD ?? 0;
+      const effUsd = vals.newUsd ?? item.newUsd ?? 0;
+      const effSales = vals.computedSales ?? Number((item.newUsd * 1.3).toFixed(1));
+      const effYuan = vals.newYuan;
+
+      const correctVal =
+        targetKind === 'D'
+          ? `${fmtQuizPrice(effD)} D`
+          : targetKind === 'yuan'
+          ? `¥${fmtQuizYuan(effYuan ?? 0)}`
+          : targetKind === 'costUsd'
+          ? `$${fmtQuizPrice(effUsd)}`
+          : `$${fmtQuizPrice(effSales)}`;
+
+      const yuanBreakdownPart = effYuan !== null ? ` · Yuan: ¥${fmtQuizYuan(effYuan)}` : '';
+      const breakdownStr = item.type === 'new'
+        ? `New Product: ${item.name} (${item.cat}) · Price D: ${fmtQuizPrice(effD)} D${yuanBreakdownPart} · USD+: $${fmtQuizPrice(effUsd)} · Sales $: $${fmtQuizPrice(effSales)}`
+        : vals.isYuanRecord
+        ? `Old Yuan: ¥${fmtQuizYuan(vals.oldYuan)} ➔ New Yuan: ¥${fmtQuizYuan(effYuan ?? 0)} · Price D: ${fmtQuizPrice(effD)} D · USD+: $${fmtQuizPrice(effUsd)} · Sales $: $${fmtQuizPrice(effSales)}`
+        : `Old: ${fmtQuizPrice(item.oldD)} D ($${fmtQuizPrice(item.oldUsd)}) ➔ New: ${fmtQuizPrice(item.newD)} D ($${fmtQuizPrice(item.newUsd)})${yuanBreakdownPart} · Sales $: $${fmtQuizPrice(effSales)} · Delta: ${item.deltaD > 0 ? '+' : ''}${fmtQuizPrice(item.deltaD)} D (${item.percentage}%)`;
+
+      result.push({
+        id: `pt-${item.id}`,
+        title: item.name,
+        subtitle: `${typeLabel} · ${oldInfo}`,
+        correctVal,
+        priceKind: targetKind,
+        rawItem: item,
+        breakdownStr,
+        assignedMode: pickAssignedMode(),
+        priceTrackerType: item.type,
+        oldD: item.oldD,
+        newD: item.newD,
+        oldUsd: item.oldUsd,
+        newUsd: item.newUsd,
+        deltaD: item.deltaD,
+        percentage: item.percentage,
+        date: item.date,
+        companyName: matchedPart?.companyName || (item as any).companyName,
+        shippingMethod: matchedPart?.shippingMethod || (item as any).shippingMethod || 'air',
+        origin: matchedPart?.origin || (item as any).origin || (item.cat && item.cat.includes('LCD') ? 'China' : 'Dubai')
+      });
+    }
+    return result;
+  }
+
+  // 3. Series Products Mode (Respects Step 1 Price choice including Yuan & All 4 Mixed)
+  if (specialChallenge === 'series') {
+    const modelsToPractice = (selectedSeriesModel && selectedSeriesModel !== '__all__')
+      ? [selectedSeriesModel]
+      : availablePhoneModels;
+
+    const seriesPool: QuestionItem[] = [];
+    modelsToPractice.forEach(model => {
+      const rawModelParts = phoneModelsMap[model] || [];
+      const modelParts = pricePracticeTarget === 'yuan'
+        ? rawModelParts.filter(hasValidYuanPrice)
+        : pricePracticeTarget === 'all'
+        ? rawModelParts.filter(p => getValidPriceKindsForPart(p).length > 0)
+        : rawModelParts;
+
+      modelParts.forEach((part, idx) => {
+        const makeSeriesQ = (
+          targetKind: QuizPriceKind,
+          label: string,
+          stepText?: string
+        ): QuestionItem => {
+          const yuanVal = parsePositivePrice(part.yuan);
+          const yuanPart = yuanVal !== null ? ` · Yuan: ¥${fmtQuizYuan(yuanVal)}` : '';
+          return {
+            id: `series-${model}-${part.id}-${targetKind}`,
+            title: part.name,
+            subtitle: `📱 Series: ${model} · Part ${idx + 1} of ${modelParts.length} (${part.cat})`,
+            priceTargetLabel: label,
+            priceStep: stepText || `Part ${idx + 1} of ${modelParts.length}`,
+            correctVal: getPartTargetPriceLabel(part, targetKind),
+            priceKind: targetKind,
+            rawItem: part,
+            breakdownStr: `Model: ${model} · Part: ${part.name} (${part.cat}) ➔ Price D: ${fmtQuizPrice(part.d)} D${yuanPart} · USD+: $${fmtQuizPrice(part.usd)} · Sales $: $${fmtQuizPrice(part.salesPrice)}`,
+            seriesModel: model,
+            seriesPartName: part.name,
+            seriesPartIndex: idx + 1,
+            seriesTotalParts: modelParts.length,
+            assignedMode: pickAssignedMode(),
+            companyName: part.companyName,
+            shippingMethod: part.shippingMethod || 'air',
+            origin: part.origin || (part.cat && part.cat.includes('LCD') ? 'China' : 'Dubai')
+          };
+        };
+
+        if (pricePracticeTarget === 'dirham') {
+          seriesPool.push(makeSeriesQ('D', 'Price D (Dirham AED)'));
+        } else if (pricePracticeTarget === 'yuan') {
+          seriesPool.push(makeSeriesQ('yuan', 'Price Yuan (¥)'));
+        } else if (pricePracticeTarget === 'costUsd') {
+          seriesPool.push(makeSeriesQ('costUsd', 'USD+ (Cost in USD)'));
+        } else if (pricePracticeTarget === 'salesPrice') {
+          seriesPool.push(makeSeriesQ('salesPrice', 'Sale Price ($)'));
+        } else {
+          const validKinds = getValidPriceKindsForPart(part);
+          if (validKinds.length === 0) return;
+          const chosen = validKinds[Math.floor(rand() * validKinds.length)];
+          const label =
+            chosen === 'D' ? 'Price D (Dirham AED)' :
+            chosen === 'yuan' ? 'Price Yuan (¥)' :
+            chosen === 'costUsd' ? 'USD+ (Cost in USD)' :
+            'Sale Price ($)';
+          seriesPool.push(makeSeriesQ(chosen, label));
+        }
+      });
+    });
+    return seriesPool;
+  }
+
+  // 4. Standard Catalog Changes Mode
+  if (mode === 'changes') {
+    const partsMap = new Map(parts.map(p => [p.name, p]));
+    return changesList
+      .filter(c => /LCD/i.test(c.cat) || /LCD/i.test(c.name))
+      .map(c => {
+        const actual = partsMap.get(c.name);
+        if (!actual) return null;
+
+        let target: QuizPriceKind = 'D';
+        if (pricePracticeTarget === 'yuan') {
+          if (!hasValidYuanPrice(actual)) return null;
+          target = 'yuan';
+        } else if (pricePracticeTarget === 'all') {
+          const validKinds = getValidPriceKindsForPart(actual);
+          if (validKinds.length === 0) return null;
+          target = validKinds[Math.floor(rand() * validKinds.length)];
+        } else if (pricePracticeTarget === 'dirham') {
+          target = 'D';
+        } else if (pricePracticeTarget === 'costUsd') {
+          target = 'costUsd';
+        } else {
+          target = 'salesPrice';
+        }
+
+        return {
+          id: `chg-${c.name}`,
+          title: c.name,
+          subtitle: c.type === 'new' ? 'NEW STOCK' : 'PRICE CHANGE',
+          correctVal: getPartTargetPriceLabel(actual, target),
+          priceKind: target,
+          rawItem: actual,
+          breakdownStr: getPartBreakdownStr(actual),
+          assignedMode: pickAssignedMode(),
+          companyName: actual.companyName,
+          shippingMethod: actual.shippingMethod || 'air',
+          origin: actual.origin || (actual.cat && actual.cat.includes('LCD') ? 'China' : 'Dubai')
+        } as QuestionItem;
+      })
+      .filter(Boolean) as QuestionItem[];
+  }
+
+  // 5. Standard Catalog Products Mode with Category, Custom, or Range filtering
+  let pool = selMode === 'custom'
+    ? parts.filter(p => customPickedIds.has(p.id))
+    : selectedCats.length > 0
+    ? parts.filter(p => selectedCats.includes(p.cat))
+    : [...parts];
+
+  if (pricePracticeTarget === 'yuan') {
+    pool = pool.filter(hasValidYuanPrice);
+  } else if (pricePracticeTarget === 'all') {
+    pool = pool.filter(p => getValidPriceKindsForPart(p).length > 0);
+  }
+
+  if (selMode === 'range') {
+    if (sortOrder === 'cheap') {
+      pool.sort((a, b) =>
+        pricePracticeTarget === 'yuan'
+          ? ((parsePositivePrice(a.yuan) ?? 0) - (parsePositivePrice(b.yuan) ?? 0))
+          : (a.d - b.d)
+      );
+    } else if (sortOrder === 'expensive') {
+      pool.sort((a, b) =>
+        pricePracticeTarget === 'yuan'
+          ? ((parsePositivePrice(b.yuan) ?? 0) - (parsePositivePrice(a.yuan) ?? 0))
+          : (b.d - a.d)
+      );
+    } else {
+      pool.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    const startIdx = Math.max(0, startRank - 1);
+    pool = pool.slice(startIdx, startIdx + questionCount);
+  } else if (shuffleOrder) {
+    pool = shuffleArray(pool);
+  }
+
+  return pool.map(p => {
+    let targetKind: QuizPriceKind = 'D';
+    if (pricePracticeTarget === 'all') {
+      const validKinds = getValidPriceKindsForPart(p);
+      targetKind = validKinds[Math.floor(rand() * validKinds.length)] || 'D';
+    } else if (pricePracticeTarget === 'dirham') {
+      targetKind = 'D';
+    } else if (pricePracticeTarget === 'yuan') {
+      targetKind = 'yuan';
+    } else if (pricePracticeTarget === 'costUsd') {
+      targetKind = 'costUsd';
+    } else if (pricePracticeTarget === 'salesPrice') {
+      targetKind = 'salesPrice';
+    }
+
+    const frozenPart: SparePartItem = { ...p };
+    return {
+      id: frozenPart.id,
+      title: frozenPart.name,
+      subtitle: frozenPart.cat,
+      correctVal: getPartTargetPriceLabel(frozenPart, targetKind),
+      priceKind: targetKind,
+      rawItem: frozenPart,
+      allThreeAnswers: {
+        d: frozenPart.d,
+        usd: frozenPart.usd,
+        salesPrice: frozenPart.salesPrice
+      },
+      breakdownStr: getPartBreakdownStr(frozenPart),
+      assignedMode: pickAssignedMode(),
+      companyName: frozenPart.companyName,
+      shippingMethod: frozenPart.shippingMethod || 'air',
+      origin: frozenPart.origin || (frozenPart.cat && frozenPart.cat.includes('LCD') ? 'China' : 'Dubai')
+    };
+  });
+}
+
+export function generateMcqOptionsForQuestion(
+  currentQ: QuestionItem,
+  parts: SparePartItem[],
+  compatList: CompatItem[],
+  specialChallenge: 'catalog' | 'series' | 'compat' | 'pricetracker'
+): string[] {
+  const correct = currentQ.correctVal;
+  const options = new Set<string>([correct]);
+
+  if (specialChallenge === 'compat') {
+    const allFits = compatList.map(c => c.fits);
+    const shuffled = shuffleArray(allFits);
+    for (const fit of shuffled) {
+      if (options.size >= 4) break;
+      options.add(fit);
+    }
+  } else if (specialChallenge === 'pricetracker' && currentQ.priceKind === 'D') {
+    if (currentQ.oldD && currentQ.oldD > 0) {
+      options.add(`${fmtQuizPrice(currentQ.oldD)} D`);
+    }
+    const shuffled = shuffleArray(parts);
+    for (const p of shuffled) {
+      if (options.size >= 4) break;
+      options.add(`${fmtQuizPrice(p.d)} D`);
+    }
+  } else if (specialChallenge === 'pricetracker' && currentQ.priceKind === 'yuan') {
+    const rawPc = currentQ.rawItem as PriceChangeRecord;
+    const oldVal = rawPc && (rawPc.priceField === 'yuan' || rawPc.currency === 'CNY')
+      ? parsePositivePrice(rawPc.oldValue ?? rawPc.oldD)
+      : null;
+    if (oldVal !== null) {
+      options.add(`¥${fmtQuizYuan(oldVal)}`);
+    }
+    const shuffledYuanParts = shuffleArray(parts.filter(hasValidYuanPrice));
+    for (const p of shuffledYuanParts) {
+      if (options.size >= 4) break;
+      options.add(getPartTargetPriceLabel(p, 'yuan'));
+    }
+  } else if (currentQ.priceKind === 'allThree') {
+    const otherParts = shuffleArray(parts.filter(p => p.name !== currentQ.title));
+    for (const p of otherParts) {
+      if (options.size >= 4) break;
+      options.add(`${fmtQuizPrice(p.d)} D · $${fmtQuizPrice(p.usd)} · $${fmtQuizPrice(p.salesPrice)}`);
+    }
+    if (options.size < 4 && currentQ.allThreeAnswers) {
+      const { d, usd, salesPrice } = currentQ.allThreeAnswers;
+      options.add(`${fmtQuizPrice(d * 1.2)} D · $${fmtQuizPrice(usd * 1.2)} · $${fmtQuizPrice(salesPrice * 1.2)}`);
+      options.add(`${fmtQuizPrice(d * 0.8)} D · $${fmtQuizPrice(usd * 0.8)} · $${fmtQuizPrice(salesPrice * 0.8)}`);
+      options.add(`${fmtQuizPrice(d * 1.5)} D · $${fmtQuizPrice(usd * 1.5)} · $${fmtQuizPrice(salesPrice * 1.5)}`);
+    }
+  } else {
+    const targetKind = currentQ.priceKind as QuizPriceKind;
+    const candidateParts = targetKind === 'yuan'
+      ? parts.filter(hasValidYuanPrice)
+      : parts;
+    const shuffledParts = shuffleArray(candidateParts);
+    for (const p of shuffledParts) {
+      if (options.size >= 4) break;
+      options.add(getPartTargetPriceLabel(p, targetKind));
+    }
+  }
+
+  // Ensure up to 4 positive options when target is yuan and catalog has <4 distinct Yuan prices
+  if (currentQ.priceKind === 'yuan' && options.size < 4) {
+    const baseNum = parsePositivePrice(correct) ?? 10;
+    const deltas = [2.5, -1.5, 5.0, 1.25, -2.5, 8.0];
+    for (const delta of deltas) {
+      if (options.size >= 4) break;
+      const cand = Math.max(0.5, Number((baseNum + delta).toFixed(2)));
+      options.add(`¥${fmtQuizYuan(cand)}`);
+    }
+  }
+
+  return shuffleArray(Array.from(options));
+}
+
+export function generateTrueFalseDataForQuestion(
+  currentQ: QuestionItem,
+  parts: SparePartItem[],
+  compatList: CompatItem[],
+  specialChallenge: 'catalog' | 'series' | 'compat' | 'pricetracker',
+  forceShouldBeTrue?: boolean,
+  randomFn: () => number = Math.random
+): { shownVal: string; isActuallyTrue: boolean } {
+  const shouldBeTrue = forceShouldBeTrue !== undefined ? forceShouldBeTrue : randomFn() > 0.5;
+  if (shouldBeTrue) {
+    return { shownVal: currentQ.correctVal, isActuallyTrue: true };
+  }
+
+  if (specialChallenge === 'compat') {
+    const otherCompat = compatList.find(c => c.fits !== currentQ.correctVal);
+    return { shownVal: otherCompat ? otherCompat.fits : 'iPhone 13 Pro / 13 Pro Max', isActuallyTrue: false };
+  }
+
+  if (currentQ.priceKind === 'allThree') {
+    const other = parts.find(p => p.name !== currentQ.title);
+    const fake = other
+      ? `${fmtQuizPrice(other.d)} D · $${fmtQuizPrice(other.usd)} · $${fmtQuizPrice(other.salesPrice)}`
+      : (currentQ.allThreeAnswers
+          ? `${fmtQuizPrice(currentQ.allThreeAnswers.d * 1.3)} D · $${fmtQuizPrice(currentQ.allThreeAnswers.usd * 1.3)} · $${fmtQuizPrice(currentQ.allThreeAnswers.salesPrice * 1.3)}`
+          : '24.5 D · $6.8 · $6.8');
+    return { shownVal: fake, isActuallyTrue: false };
+  }
+
+  const targetKind = currentQ.priceKind as QuizPriceKind;
+  const candidateParts = parts.filter(p => {
+    if (p.name === currentQ.title) return false;
+    if (targetKind === 'yuan' && !hasValidYuanPrice(p)) return false;
+    return getPartTargetPriceLabel(p, targetKind) !== currentQ.correctVal;
+  });
+
+  if (candidateParts.length > 0) {
+    const picked = candidateParts[Math.floor(randomFn() * candidateParts.length)];
+    return { shownVal: getPartTargetPriceLabel(picked, targetKind), isActuallyTrue: false };
+  }
+
+  if (targetKind === 'yuan') {
+    const baseNum = parsePositivePrice(currentQ.correctVal) ?? 10;
+    const alt = Math.max(0.5, Number((baseNum + 2.5).toFixed(2)));
+    return { shownVal: `¥${fmtQuizYuan(alt)}`, isActuallyTrue: false };
+  }
+
+  const fallback = targetKind === 'D' ? '24.5 D' : '$24.5';
+  return { shownVal: fallback === currentQ.correctVal ? '$29.5' : fallback, isActuallyTrue: false };
+}
+
+export function evaluateTypedQuizAnswer(
+  userInput: string,
+  currentQ: QuestionItem,
+  specialChallenge: 'catalog' | 'series' | 'compat' | 'pricetracker'
+): boolean {
+  if (!userInput.trim()) return false;
+  if (specialChallenge === 'compat' || currentQ.subtitle === 'Compatible Screen Model') {
+    const u = userInput.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    const c = currentQ.correctVal.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    return u.length >= 2 && (c === u || c.includes(u) || u.includes(c));
+  }
+  const cleanUser = userInput.trim().toLowerCase().replace(/[^0-9.]/g, '');
+  const cleanCorrect = currentQ.correctVal.toLowerCase().replace(/[^0-9.]/g, '');
+  const userNum = parseFloat(cleanUser);
+  const correctNum = parseFloat(cleanCorrect);
+  const tolerance = currentQ.priceKind === 'yuan' ? 0.015 : 0.25;
+  return !isNaN(userNum) && !isNaN(correctNum) && Math.abs(userNum - correctNum) < tolerance;
+}
+

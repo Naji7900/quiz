@@ -201,6 +201,10 @@ export class GoogleSheetsService {
     return Boolean(this.authToken);
   }
 
+  public static getAuthToken(): string | null {
+    return this.authToken;
+  }
+
   public static onAuthRequired(cb: (info: { setupRequired: boolean; reason?: string }) => void): () => void {
     this.authRequiredListeners.add(cb);
     return () => {

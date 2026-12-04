@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculatePricing, type SparePartItem, type RegisteredCompany } from '../src/data/initialData';
 import {
+  calculatePricing,
+  AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+  type SparePartItem,
+  type RegisteredCompany
+} from '../src/data/initialData';
+import {
+  BULK_AUTO_DETECT_CATEGORY,
+  isAutoDetectCategoryMode,
+  suggestCategoryForProductName,
   createEmptyBulkDraftRow,
   computeBulkDefaultUsdPreview,
   recalculateBulkRowFields,
@@ -19,6 +27,28 @@ import {
   type BulkPricingContext,
   type BulkDraftRow
 } from '../src/utils/bulkProductEngine';
+import {
+  MAX_INVOICE_SCAN_RETRIES,
+  classifyClientScanResponseError,
+  computeRateLimitRetryDelayMs,
+  clientPointToNormalized,
+  rectFromDragPoints,
+  applyRegionMove,
+  applyRegionResize,
+  hasVariantConflict,
+  matchExtractedLineToCatalog,
+  searchNajiCatalogAutocomplete,
+  buildReviewedInvoiceRows,
+  evaluateReviewedInvoiceRows,
+  buildBulkDraftRowsFromInvoice,
+  type ExtractedInvoiceLine
+} from '../src/utils/invoiceScannerEngine';
+import {
+  applyFillNajiSalesToRows,
+  countManualSalesOverwriteConflicts,
+  getRowLossWarning,
+  matchDraftRowForNajiSales
+} from '../src/utils/najiSalesFillEngine';
 
 const TEST_COMPANIES: RegisteredCompany[] = [
   { id: 'c1', name: 'Dubai VX', phoneNo: '0501234', location: 'Deira Dubai', note: '', createdAt: '2026-01-01' },
@@ -641,4 +671,1241 @@ test('Bulk Price Settings: Mixed-origin safety, Selected Rows, Empty Price Field
   assert.equal(selectedMixedRes.rows[3].dInput, '99');
   assert.equal(selectedMixedRes.rows[3].salesPriceInput, '35');
 });
+
+test('Smart Auto Category Detection: All-category catalog search, variation matching, and exact DB category assignment', () => {
+  const richCatalog: SparePartItem[] = [
+    ...EXISTING_CATALOG,
+    {
+      id: 'DX-000201',
+      name: 'LCD TECNO KL6 / x6882',
+      cat: 'TECNO /  LCD',
+      d: 20.3,
+      usd: 6.38,
+      yuan: 0,
+      salesPrice: 9.0,
+      salesPriceD: 20.3,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000202',
+      name: 'LCD IPHONE GX X14 PRO MAX',
+      cat: 'IPhone / LCD',
+      d: 97,
+      usd: 27.1,
+      yuan: 0,
+      salesPrice: 34,
+      salesPriceD: 97,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000203',
+      name: 'LCD REDMI 13C',
+      cat: 'REDMI / LCD',
+      d: 22,
+      usd: 6.64,
+      yuan: 0,
+      salesPrice: 9.5,
+      salesPriceD: 22,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    }
+  ];
+
+  // Auto Detect mode searches across ALL categories when categoryFilter is BULK_AUTO_DETECT_CATEGORY or ''
+  const tecnoMatches = searchCatalogSuggestions('TECNO KL6', richCatalog, BULK_AUTO_DETECT_CATEGORY);
+  assert.equal(tecnoMatches.length, 1);
+  assert.equal(tecnoMatches[0].cat, 'TECNO /  LCD');
+
+  // Variation matching: "GX 14 PRO MAX" finds "LCD IPHONE GX X14 PRO MAX"
+  const gxMatches = searchCatalogSuggestions('GX 14 PRO MAX', richCatalog, '');
+  assert.equal(gxMatches.length, 1);
+  assert.equal(gxMatches[0].id, 'DX-000202');
+  assert.equal(gxMatches[0].cat, 'IPhone / LCD');
+
+  // Multiple matching products for model "A12" are ALL returned across categories (never silently picks 1)
+  const a12Matches = searchCatalogSuggestions('A12', richCatalog, BULK_AUTO_DETECT_CATEGORY);
+  assert.equal(a12Matches.length, 2);
+  const a12Cats = new Set(a12Matches.map((m) => m.cat));
+  assert.equal(a12Cats.has('SAMSUNG / BATTERY'), true);
+  assert.equal(a12Cats.has('Samsung / LCD'), true);
+
+  // Selecting an existing product from a DIFFERENT company/shipment populates exact DB category
+  // while preserving batch Company, Shipment, Origin & 3-field identity (creates new SKU, no overwrite)
+  const autoChinaDefaults: BulkBatchDefaults = {
+    ...TEST_DEFAULTS,
+    companyName: 'Naji Hassan',
+    category: BULK_AUTO_DETECT_CATEGORY,
+    origin: 'China',
+    shippingMethod: 'sea'
+  };
+  assert.equal(isAutoDetectCategoryMode(autoChinaDefaults.category), true);
+
+  let row = createEmptyBulkDraftRow(autoChinaDefaults);
+  assert.equal(row.cat, ''); // Auto Detect starts empty until recognized/confirmed
+
+  row = applyExistingSuggestionToRow(row, tecnoMatches[0], autoChinaDefaults);
+  assert.equal(row.cat, 'TECNO /  LCD');
+  assert.equal(row.catSource, 'catalog');
+  assert.equal(row.companyName, 'Naji Hassan');
+  assert.equal(row.shippingMethod, 'sea');
+  assert.equal(row.origin, 'China');
+
+  // Changing a batch setting later (e.g. shipping air) must NOT wipe the catalog-detected category
+  const updatedBatch = applyBatchDefaultsToRows(
+    [row],
+    { ...autoChinaDefaults, shippingMethod: 'air' },
+    TEST_CTX,
+    false
+  );
+  assert.equal(updatedBatch[0].cat, 'TECNO /  LCD');
+
+  // Evaluate 3-field identity: Naji Hassan + Sea != Dubai VX + Air -> classifies as NEW Product (won't overwrite DX-000201)
+  row = recalculateBulkRowFields(row, 'yuan', '25', TEST_CTX);
+  row = recalculateBulkRowFields(row, 'salesPrice', '6.5', TEST_CTX);
+  const ev = evaluateBulkRows([row], richCatalog, ARCHIVED_CATALOG, autoChinaDefaults, 7.23);
+  assert.equal(ev.evaluated[0].effectiveIntent, 'add');
+  assert.notEqual(ev.evaluated[0].resolvedId, 'DX-000201');
+  assert.equal(ev.evaluated[0].sameNameOtherVariants.length, 1);
+});
+
+test('Smart Auto Category Detection: Suggests only registered categories, blocks uncertain/ambiguous products, and supports mixed paste', () => {
+  const catalogWithA12: SparePartItem[] = [
+    ...EXISTING_CATALOG,
+    {
+      id: 'DX-000301',
+      name: 'LCD SAM A12 ORIGINAL',
+      cat: 'SAMSUNG / LCD',
+      d: 40,
+      usd: 11.55,
+      yuan: 0,
+      salesPrice: 15,
+      salesPriceD: 40,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    }
+  ];
+
+  // 1) Reliable examples resolved strictly against registered categories
+  const sTecno = suggestCategoryForProductName('TECNO KL6 PRO', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(sTecno.status, 'suggested');
+  assert.equal(sTecno.category, 'TECNO /  LCD');
+
+  const sLcdA12 = suggestCategoryForProductName('LCD A12 OLED', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(sLcdA12.status, 'suggested');
+  assert.equal(sLcdA12.category, 'SAMSUNG / LCD');
+
+  const sBatA12 = suggestCategoryForProductName('BATTERY A12', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(sBatA12.status, 'suggested');
+  assert.equal(sBatA12.category, 'SAMSUNG / BATTERY');
+
+  const sGx14 = suggestCategoryForProductName('GX 14 PRO MAX', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(sGx14.status, 'suggested');
+  assert.equal(sGx14.category, 'IPhone / LCD');
+
+  const sRedmi13c = suggestCategoryForProductName('LCD REDMI 13C', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(sRedmi13c.status, 'suggested');
+  assert.equal(sRedmi13c.category, 'REDMI / LCD');
+
+  // 2) Never invents unregistered categories (e.g., ITEL / BATTERY does not exist in AUTHENTIC_GOOGLE_SHEET_CATEGORIES)
+  const sItelBat = suggestCategoryForProductName('BATTERY ITEL A60', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.notEqual(sItelBat.category, 'ITEL / BATTERY');
+  assert.equal(sItelBat.category, null);
+
+  // 3) Ambiguous model without part type ("A12" matches both BATTERY and LCD in catalog) -> never silently guesses
+  const sAmbiguousA12 = suggestCategoryForProductName('A12', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(sAmbiguousA12.status, 'ambiguous');
+  assert.equal(sAmbiguousA12.category, null);
+  assert.equal(sAmbiguousA12.candidates.length >= 2, true);
+
+  // 4) Completely unknown product -> none (requires manual selection, validation blocks saving empty category)
+  const sUnknown = suggestCategoryForProductName('MYSTERY MODULE 999', AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(sUnknown.status, 'none');
+  assert.equal(sUnknown.category, null);
+
+  // 5) Mixed-category TSV paste in Auto Detect mode without Category column
+  const autoDefaults: BulkBatchDefaults = {
+    ...TEST_DEFAULTS,
+    category: BULK_AUTO_DETECT_CATEGORY
+  };
+  const mixedPaste = [
+    'TECNO KL6\t22\t7',
+    'BATTERY A12\t10\t4',
+    'MYSTERY MODULE 999\t15\t5'
+  ].join('\n');
+  const parsedMixed = parseBulkPasteText(mixedPaste, autoDefaults, TEST_CTX, AUTHENTIC_GOOGLE_SHEET_CATEGORIES, catalogWithA12);
+  assert.equal(parsedMixed.length, 3);
+  assert.equal(parsedMixed[0].cat, 'TECNO /  LCD');
+  assert.equal(parsedMixed[1].cat, 'SAMSUNG / BATTERY');
+  assert.equal(parsedMixed[2].cat, ''); // Uncertain left blank
+
+  const evalMixed = evaluateBulkRows(parsedMixed, catalogWithA12, ARCHIVED_CATALOG, autoDefaults, 7.23);
+  assert.equal(evalMixed.evaluated[0].effectiveIntent, 'add');
+  assert.equal(evalMixed.evaluated[1].effectiveIntent, 'add');
+  assert.equal(evalMixed.evaluated[2].status, 'error'); // Category is required
+  assert.equal(evalMixed.evaluated[2].validationErrors.includes('Category is required'), true);
+});
+
+test('Visual Column Selection Geometry: zoom/pan normalized coordinates, drag create, move clamp & 8-handle resize', () => {
+  // At 200% zoom and panned preview container offset (-150, -80) with size 1200x1600:
+  const containerRect = { left: -150, top: -80, width: 1200, height: 1600 };
+  const p1 = clientPointToNormalized(90, 240, containerRect);  // (90 - (-150))/1200 = 0.20, (240 - (-80))/1600 = 0.20
+  const p2 = clientPointToNormalized(570, 1200, containerRect); // (570+150)/1200 = 0.60, (1200+80)/1600 = 0.80
+
+  const drawn = rectFromDragPoints(p2.x, p2.y, p1.x, p1.y); // reversed drag direction supported cleanly
+  assert.equal(drawn.x, 0.2);
+  assert.equal(drawn.y, 0.2);
+  assert.equal(drawn.width, 0.4);
+  assert.equal(drawn.height, 0.6);
+
+  // Move right past boundary clamps cleanly without shrinking width
+  const moved = applyRegionMove(drawn, 0.9, 0.05);
+  assert.equal(moved.x, 0.6);
+  assert.equal(moved.width, 0.4);
+  assert.equal(moved.y, 0.25);
+
+  // Resize east handle expands width up to 1.0, resize west shrinks cleanly
+  const resized = applyRegionResize(drawn, 'se', 0.1, 0.1);
+  assert.equal(resized.width, 0.5);
+  assert.equal(resized.height, 0.7);
+});
+
+test('NAJI Catalog Smart Matching: exact/strong/possible priority, equivalences, variant isolation, category inheritance & autocomplete', () => {
+  const najiCatalog: SparePartItem[] = [
+    ...EXISTING_CATALOG,
+    {
+      id: 'DX-000401',
+      name: 'LCD SAM A12 INCELL NF',
+      cat: 'SAMSUNG / LCD',
+      d: 32,
+      usd: 9.37,
+      yuan: 0,
+      salesPrice: 12,
+      salesPriceD: 32,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000402',
+      name: 'LCD SAM A12 OLED WF',
+      cat: 'SAMSUNG / LCD',
+      d: 75,
+      usd: 21.09,
+      yuan: 0,
+      salesPrice: 26,
+      salesPriceD: 75,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000403',
+      name: 'LCD IPHONE X14 PRO MAX GX',
+      cat: 'IPhone / LCD',
+      d: 140,
+      usd: 38.8,
+      yuan: 0,
+      salesPrice: 46,
+      salesPriceD: 140,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000404',
+      name: 'LCD IPHONE X14 PRO MAX JH',
+      cat: 'IPhone / LCD',
+      d: 110,
+      usd: 30.62,
+      yuan: 0,
+      salesPrice: 37,
+      salesPriceD: 110,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000405',
+      name: 'LCD REDMI 13C',
+      cat: 'REDMI / LCD',
+      d: 25,
+      usd: 7.46,
+      yuan: 0,
+      salesPrice: 10,
+      salesPriceD: 25,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    }
+  ];
+
+  // Strict variant isolation: never cross-match tiers, frame, edition, network, or Original vs Copy
+  assert.equal(hasVariantConflict('LCD A12 OLED', 'LCD SAM A12 INCELL'), true);
+  assert.equal(hasVariantConflict('LCD A12 WF', 'LCD SAM A12 NF'), true);
+  assert.equal(hasVariantConflict('LCD IPHONE 14 PRO MAX GX', 'LCD IPHONE 14 PRO MAX JH'), true);
+  assert.equal(hasVariantConflict('LCD IPHONE 14 PRO MAX MP+', 'LCD IPHONE 14 PRO MAX DD'), true);
+  assert.equal(hasVariantConflict('LCD A12 ORIGINAL', 'LCD A12 COPY'), true);
+  assert.equal(hasVariantConflict('LCD A15 4G', 'LCD A15 5G'), true);
+  assert.equal(hasVariantConflict('LCD 14 PRO MAX', 'LCD 14 PRO'), true);
+
+  // Equivalence 1: Apple / IPP + 14 PRO MAX GX -> inherits actual NAJI name 'LCD IPHONE X14 PRO MAX GX' & 'IPhone / LCD'
+  const ippLine: ExtractedInvoiceLine = {
+    lineId: 'l-ipp',
+    rowIndex: 1,
+    sourceFileIndex: 0,
+    sourceFileName: 'inv.png',
+    originalName: 'New IPP 14 Pro Max GX LCD For iPhone',
+    unitPrice: 135,
+    aiNeedsReview: false
+  };
+  const ippMatch = matchExtractedLineToCatalog(
+    ippLine,
+    najiCatalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    'Dubai VX',
+    'air',
+    BULK_AUTO_DETECT_CATEGORY
+  );
+  assert.equal(ippMatch.matchedPart?.id, 'DX-000403');
+  assert.equal(ippMatch.matchedPart?.name, 'LCD IPHONE X14 PRO MAX GX');
+  assert.equal(ippMatch.matchedPart?.cat, 'IPhone / LCD'); // Inherits registered category, NEVER 'Apple'
+  assert.equal(ippMatch.matchConfidence === 'exact' || ippMatch.matchConfidence === 'strong', true);
+
+  // Equivalence 2: Mixed Chinese-English '三星 A12 液晶总成 INCELL 不带框' -> DX-000401 ('LCD SAM A12 INCELL NF')
+  const cnMatch = matchExtractedLineToCatalog(
+    {
+      lineId: 'l-cn',
+      rowIndex: 2,
+      sourceFileIndex: 0,
+      sourceFileName: 'cn.png',
+      originalName: '三星 A12 液晶总成 INCELL 不带框',
+      unitPrice: 45,
+      aiNeedsReview: false
+    },
+    najiCatalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    'Naji Hassan',
+    'sea',
+    BULK_AUTO_DETECT_CATEGORY
+  );
+  assert.equal(cnMatch.matchedPart?.id, 'DX-000401');
+  assert.ok(cnMatch.differentCompanyOrShipmentNotice);
+
+  // Equivalence 3: Xiaomi / 红米 13C -> 'LCD REDMI 13C'
+  const redmiMatch = matchExtractedLineToCatalog(
+    {
+      lineId: 'l-xm',
+      rowIndex: 3,
+      sourceFileIndex: 0,
+      sourceFileName: 'cn.png',
+      originalName: 'XIAOMI 13C LCD',
+      unitPrice: 40,
+      aiNeedsReview: false
+    },
+    najiCatalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    'Dubai VX',
+    'air',
+    BULK_AUTO_DETECT_CATEGORY
+  );
+  assert.equal(redmiMatch.matchedPart?.id, 'DX-000405');
+
+  // Ambiguous GX vs JH when invoice omits tier -> Possible Match requiring confirmation (NOT auto-selected!)
+  const ambMatch = matchExtractedLineToCatalog(
+    {
+      lineId: 'l-amb',
+      rowIndex: 4,
+      sourceFileIndex: 0,
+      sourceFileName: 'inv.png',
+      originalName: 'LCD IPHONE 14 PRO MAX',
+      unitPrice: 120,
+      aiNeedsReview: false
+    },
+    najiCatalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    'Dubai VX',
+    'air',
+    BULK_AUTO_DETECT_CATEGORY
+  );
+  assert.equal(ambMatch.matchConfidence, 'possible');
+  assert.equal(ambMatch.matchedPart, null);
+  assert.equal(ambMatch.matchCandidates.length >= 2, true);
+
+  // Category Default Scoping: Concrete Category Default ('SAMSUNG / LCD') restricts matches unless expanded
+  const scopedOut = matchExtractedLineToCatalog(
+    ippLine,
+    najiCatalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    'Dubai VX',
+    'air',
+    'SAMSUNG / LCD',
+    false
+  );
+  assert.equal(scopedOut.matchedPart, null);
+  assert.equal(scopedOut.matchConfidence, 'new');
+
+  // Expanded search recovers iPhone match even when Category Default is fixed
+  const expanded = matchExtractedLineToCatalog(
+    ippLine,
+    najiCatalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    'Dubai VX',
+    'air',
+    'SAMSUNG / LCD',
+    true
+  );
+  assert.equal(expanded.matchedPart?.id, 'DX-000403');
+
+  // Manual searchable NAJI catalog autocomplete for '14 PRO MAX' returns GX, JH & 13 PRO MAX variants
+  const autoResults = searchNajiCatalogAutocomplete('14 PRO MAX', najiCatalog, '', true, 10);
+  const autoNames = new Set(autoResults.map((p) => p.name));
+  assert.equal(autoNames.has('LCD IPHONE X14 PRO MAX GX'), true);
+  assert.equal(autoNames.has('LCD IPHONE X14 PRO MAX JH'), true);
+});
+
+test('AI Invoice Scanner Import: enforces AED/RMB columns, protects scanned prices from Bulk Price Settings, preserves drafts & 48-row batches', () => {
+  const existingDraft = [
+    createEmptyBulkDraftRow(TEST_DEFAULTS, { name: 'ALREADY IN DRAFT LCD' })
+  ];
+
+  const lines: ExtractedInvoiceLine[] = [
+    {
+      lineId: 'r1',
+      rowIndex: 1,
+      sourceFileIndex: 0,
+      sourceFileName: 'dubai.jpg',
+      originalName: 'IPHONE 13 PRO MAX OLED',
+      unitPrice: 180,
+      aiNeedsReview: false
+    },
+    {
+      // Possible match / ambiguous -> must start UNSELECTED until user confirms
+      lineId: 'r2',
+      rowIndex: 2,
+      sourceFileIndex: 0,
+      sourceFileName: 'dubai.jpg',
+      originalName: 'LCD BRANDNEW UNLISTED MODEL X1',
+      unitPrice: 55,
+      aiNeedsReview: false
+    },
+    {
+      // Missing unit price -> Needs Review & UNSELECTED
+      lineId: 'r3',
+      rowIndex: 3,
+      sourceFileIndex: 0,
+      sourceFileName: 'dubai.jpg',
+      originalName: 'BLURRY ROW LCD',
+      unitPrice: null,
+      aiNeedsReview: true,
+      uncertainReason: 'Unreadable unit price'
+    }
+  ];
+
+  const reviewed = buildReviewedInvoiceRows(
+    lines,
+    EXISTING_CATALOG,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    existingDraft,
+    { ...TEST_DEFAULTS, category: 'IPhone / LCD' },
+    false
+  );
+
+  assert.equal(reviewed.rows[0].status, 'exact');
+  assert.equal(reviewed.rows[0].selected, true);
+  assert.equal(reviewed.rows[2].status, 'needs_review');
+  assert.equal(reviewed.rows[2].selected, false);
+
+  // Import with AED selected -> populates Dirham, Origin Dubai, locks overrides.d = true
+  const { importedRows: aedImported } = buildBulkDraftRowsFromInvoice(
+    reviewed.rows,
+    'AED',
+    TEST_DEFAULTS,
+    TEST_CTX,
+    existingDraft
+  );
+  assert.equal(aedImported.length >= 1, true);
+  assert.equal(aedImported[0].origin, 'Dubai');
+  assert.equal(aedImported[0].dInput, '180');
+  assert.equal(aedImported[0].yuanInput, '');
+  assert.equal(aedImported[0].overrides?.d, true);
+  assert.equal(Number(aedImported[0].usdInput), calculatePricing(180, 0.65, 7.23).costUsd);
+
+  // Bulk Price Settings Default Dirham=999 MUST NOT overwrite scanned invoice price unless user confirms overwrite!
+  const conflictCount = countBulkPriceManualConflicts(
+    aedImported,
+    { defaultDirham: '999', defaultYuan: '', defaultSales: '', autoApplyToNewRows: true },
+    { mode: 'all' }
+  );
+  assert.equal(conflictCount, aedImported.length);
+
+  // Import 48 RMB products -> populates Yuan, Origin China, locks overrides.yuan = true, 48 unique IDs
+  const batch48: ExtractedInvoiceLine[] = Array.from({ length: 48 }, (_, i) => ({
+    lineId: `b48-${i}`,
+    rowIndex: i + 1,
+    sourceFileIndex: 0,
+    sourceFileName: 'cn_batch.png',
+    originalName: `LCD INFINIX SMART ${200 + i} OLED`,
+    unitPrice: 18 + i * 0.5,
+    aiNeedsReview: false
+  }));
+  const chinaDefaults: BulkBatchDefaults = {
+    ...TEST_DEFAULTS,
+    companyName: 'Naji Hassan',
+    category: 'Infinix / LCD',
+    origin: 'China',
+    shippingMethod: 'sea'
+  };
+  const rev48 = buildReviewedInvoiceRows(
+    batch48,
+    EXISTING_CATALOG,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    existingDraft,
+    chinaDefaults
+  );
+  assert.equal(rev48.summary.totalExtracted, 48);
+
+  const { importedRows: rmb48 } = buildBulkDraftRowsFromInvoice(
+    rev48.rows,
+    'RMB',
+    chinaDefaults,
+    TEST_CTX,
+    existingDraft
+  );
+  assert.equal(rmb48.length, 48);
+  assert.equal(rmb48[0].origin, 'China');
+  assert.equal(rmb48[0].yuanInput, '18');
+  assert.equal(rmb48[0].dInput, '');
+  assert.equal(rmb48[0].overrides?.yuan, true);
+
+  const eval48 = evaluateBulkRows(rmb48, EXISTING_CATALOG, ARCHIVED_CATALOG, chinaDefaults, 7.23);
+  assert.equal(eval48.summary.nonEmptyProducts, 48);
+  assert.equal(eval48.summary.readyToSaveCount, 48);
+  assert.equal(eval48.summary.hasBlockers, false);
+  assert.equal(new Set(eval48.evaluated.map((e) => e.resolvedId)).size, 48);
+});
+
+test('Fill NAJI Sales: exact fill, different supplier suggestion, variant isolation, manual protection, no USD+ fallback & loss warning', () => {
+  const najiCatalog: SparePartItem[] = [
+    {
+      id: 'DX-000501',
+      name: 'INFINIX SMART 9 / X6720',
+      cat: 'Infinix / LCD',
+      d: 15,
+      usd: 4.74,
+      yuan: 0,
+      salesPrice: 5.3,
+      salesPriceD: 19.45,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000502',
+      name: 'LCD SAM A12 INCELL',
+      cat: 'SAMSUNG / LCD',
+      d: 25,
+      usd: 7.46,
+      yuan: 0,
+      salesPrice: 9.5,
+      salesPriceD: 35,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000503',
+      name: 'LCD SAM A12 OLED',
+      cat: 'SAMSUNG / LCD',
+      d: 60,
+      usd: 17,
+      yuan: 0,
+      salesPrice: 22.0,
+      salesPriceD: 80,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000504',
+      name: 'LCD REDMI 13C',
+      cat: 'REDMI / LCD',
+      d: 0,
+      yuan: 30,
+      usd: 4.35,
+      salesPrice: 6.25,
+      salesPriceD: 23,
+      expense: 0.2,
+      companyName: 'Naji Hassan',
+      shippingMethod: 'sea',
+      origin: 'China',
+      isCustom: true
+    },
+    {
+      id: 'DX-000505',
+      name: 'ZERO PRICE PART',
+      cat: 'Infinix / LCD',
+      d: 10,
+      usd: 3.37,
+      yuan: 0,
+      salesPrice: 0,
+      salesPriceD: 0,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    }
+  ];
+
+  // Row 1: Exact composite match (INFINIX SMART 9 / X6720 under Dubai VX Air) with HIGHER new Dirham cost ($5.70 USD+) -> fills $5.30 AND triggers Loss -$0.40 warning!
+  let rowLossExact = createEmptyBulkDraftRow(TEST_DEFAULTS, {
+    name: 'INFINIX SMART 9 / X6720',
+    cat: 'Infinix / LCD',
+    companyName: 'Dubai VX',
+    shippingMethod: 'air'
+  });
+  rowLossExact = recalculateBulkRowFields(rowLossExact, 'd', '18.53', TEST_CTX); // 18.53/3.67 + 0.65 = $5.70 (also auto-copied to salesPriceInput initially while salesPriceManual=false)
+
+  // Row 2: Variant check - A12 OLED entered for Dubai VX Air must NEVER pull INCELL ($9.50) and must match OLED ($22.00)
+  let rowVariantOled = createEmptyBulkDraftRow(TEST_DEFAULTS, {
+    name: 'LCD SAM A12 OLED',
+    cat: 'SAMSUNG / LCD',
+    companyName: 'Dubai VX',
+    shippingMethod: 'air'
+  });
+  rowVariantOled = recalculateBulkRowFields(rowVariantOled, 'd', '62', TEST_CTX);
+
+  // Row 3: Different Company/Shipment ('LCD REDMI 13C' saved under Naji Hassan Sea at $6.25, draft is Dubai VX Air) -> Needs Confirmation suggestion (NOT silent fill!)
+  let rowOtherCompany = createEmptyBulkDraftRow(TEST_DEFAULTS, {
+    name: 'LCD REDMI 13C',
+    cat: 'REDMI / LCD',
+    companyName: 'Dubai VX',
+    shippingMethod: 'air'
+  });
+  rowOtherCompany = recalculateBulkRowFields(rowOtherCompany, 'd', '15', TEST_CTX);
+
+  // Row 4: Brand new / zero-price product -> No Previous Sales Price; auto-copied USD+ cost placeholder MUST be cleared (NEVER left as Sales $)
+  let rowBrandNew = createEmptyBulkDraftRow(TEST_DEFAULTS, {
+    name: 'BRAND NEW TECNO SPARK 30',
+    cat: 'TECNO /  LCD',
+    companyName: 'Dubai VX',
+    shippingMethod: 'air'
+  });
+  rowBrandNew = recalculateBulkRowFields(rowBrandNew, 'd', '20', TEST_CTX);
+  assert.ok(parseFloat(rowBrandNew.salesPriceInput) > 0); // had auto-copied USD+ placeholder before fill
+
+  // Row 5: Manually edited Sales Price on exact catalog match -> protected unless overwriteManualSales is true
+  let rowManualProtected = createEmptyBulkDraftRow(TEST_DEFAULTS, {
+    name: 'LCD SAM A12 INCELL',
+    cat: 'SAMSUNG / LCD',
+    companyName: 'Dubai VX',
+    shippingMethod: 'air'
+  });
+  rowManualProtected = recalculateBulkRowFields(rowManualProtected, 'd', '25', TEST_CTX);
+  rowManualProtected = {
+    ...recalculateBulkRowFields(rowManualProtected, 'salesPrice', '14.00', TEST_CTX),
+    overrides: { salesPrice: true }
+  };
+
+  // Row 6: Synced row -> completely untouched
+  const rowSynced = createEmptyBulkDraftRow(TEST_DEFAULTS, {
+    name: 'INFINIX SMART 9 / X6720',
+    cat: 'Infinix / LCD',
+    salesPriceInput: '99.00',
+    syncState: 'synced_added'
+  });
+
+  const allDrafts = [rowLossExact, rowVariantOled, rowOtherCompany, rowBrandNew, rowManualProtected, rowSynced];
+
+  // Conflict check detects 1 manually edited row (rowManualProtected)
+  assert.equal(countManualSalesOverwriteConflicts(allDrafts, TEST_DEFAULTS, najiCatalog), 1);
+
+  // Run Fill NAJI Sales preserving manual edits
+  const preservedRun = applyFillNajiSalesToRows(allDrafts, TEST_DEFAULTS, najiCatalog, 7.23, {
+    overwriteManualSales: false
+  });
+
+  // Row 1 filled $5.30, cost Dirham/USD+ untouched, Loss -$0.40 flagged without raising Sales $
+  assert.equal(preservedRun.rows[0].salesPriceInput, '5.30');
+  assert.equal(preservedRun.rows[0].dInput, '18.53');
+  assert.equal(preservedRun.rows[0].usdInput, '5.7');
+  assert.equal(preservedRun.feedbackByDraftId[rowLossExact.draftId].status, 'filled');
+  const lossInfo = getRowLossWarning(Number(preservedRun.rows[0].usdInput), preservedRun.rows[0].salesPriceInput);
+  assert.equal(lossInfo.isLoss, true);
+  assert.equal(lossInfo.lossAmount, 0.4);
+
+  // Subsequent cost edit (e.g., cargo/Dirham adjustment) MUST NOT overwrite restored NAJI Sales Price
+  const afterCostEdit = recalculateBulkRowFields(preservedRun.rows[0], 'd', '22', TEST_CTX);
+  assert.equal(afterCostEdit.salesPriceInput, '5.30');
+
+  // Row 2 matched OLED ($22.00), NOT INCELL ($9.50)
+  assert.equal(preservedRun.rows[1].salesPriceInput, '22.00');
+  assert.equal(preservedRun.rows[1].dInput, '62');
+
+  // Row 3 other company/shipment suggests $6.25 without blindly filling
+  assert.equal(preservedRun.feedbackByDraftId[rowOtherCompany.draftId].status, 'needs_confirmation');
+  assert.equal(preservedRun.feedbackByDraftId[rowOtherCompany.draftId].candidates[0].salesPrice, 6.25);
+  assert.equal(preservedRun.rows[2].salesPriceInput, '');
+
+  // Row 4 completely new -> no_previous_price and USD+ placeholder NEVER substituted into Sales $
+  assert.equal(preservedRun.feedbackByDraftId[rowBrandNew.draftId].status, 'no_previous_price');
+  assert.equal(preservedRun.rows[3].salesPriceInput, '');
+  assert.equal(preservedRun.rows[3].dInput, '20');
+
+  // Row 5 manual Sales $14.00 preserved
+  assert.equal(preservedRun.rows[4].salesPriceInput, '14.00');
+  assert.equal(preservedRun.feedbackByDraftId[rowManualProtected.draftId].status, 'manual_preserved');
+
+  // Row 6 synced row untouched
+  assert.equal(preservedRun.rows[5].salesPriceInput, '99.00');
+
+  // Verify completion summary counts
+  assert.deepEqual(preservedRun.summary, {
+    filledCount: 2,
+    manualPreservedCount: 1,
+    noPreviousPriceCount: 1,
+    needsConfirmationCount: 1,
+    lossWarningCount: 1
+  });
+
+  // Explicit overwrite mode updates manual Sales Price to catalog's $9.50
+  const overwriteRun = applyFillNajiSalesToRows(allDrafts, TEST_DEFAULTS, najiCatalog, 7.23, {
+    overwriteManualSales: true
+  });
+  assert.equal(overwriteRun.rows[4].salesPriceInput, '9.50');
+  assert.equal(overwriteRun.summary.filledCount, 3);
+  assert.equal(overwriteRun.summary.manualPreservedCount, 0);
+
+  // Zero-price existing catalog record also reports no_previous_price
+  const zeroMatch = matchDraftRowForNajiSales(
+    createEmptyBulkDraftRow(TEST_DEFAULTS, { name: 'ZERO PRICE PART', cat: 'Infinix / LCD' }),
+    TEST_DEFAULTS,
+    najiCatalog
+  );
+  assert.equal(zeroMatch.status, 'no_previous_price');
+
+  // Variant conflict guard: 'LCD SAM A12 WF' must NOT match 'LCD SAM A12 NF'
+  const nfOnlyCatalog: SparePartItem[] = [
+    { ...najiCatalog[1], id: 'DX-NF', name: 'LCD SAM A12 NF', salesPrice: 11 }
+  ];
+  const wfMatch = matchDraftRowForNajiSales(
+    createEmptyBulkDraftRow(TEST_DEFAULTS, { name: 'LCD SAM A12 WF', cat: 'SAMSUNG / LCD' }),
+    TEST_DEFAULTS,
+    nfOnlyCatalog
+  );
+  assert.equal(wfMatch.status, 'no_previous_price');
+});
+
+test('Invoice Scanner Company Column: inherits batch default, shows catalog reference without replacing, supports per-row changes & preserves company SKU rules on import', () => {
+  const catalog: SparePartItem[] = [
+    {
+      id: 'DX-000601',
+      name: 'IPHONE 13 PRO MAX OLED',
+      cat: 'IPhone / LCD',
+      d: 180,
+      usd: 49.7,
+      yuan: 0,
+      salesPrice: 60,
+      salesPriceD: 220,
+      expense: 0.65,
+      companyName: 'Naji Hassan', // Differs from batch company 'Dubai VX'
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000602',
+      name: 'LCD SAM A12 INCELL',
+      cat: 'SAMSUNG / LCD',
+      d: 25,
+      usd: 7.46,
+      yuan: 0,
+      salesPrice: 11,
+      salesPriceD: 40,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    }
+  ];
+
+  const batchDefaults: BulkBatchDefaults = {
+    ...TEST_DEFAULTS,
+    companyName: 'Dubai VX',
+    category: BULK_AUTO_DETECT_CATEGORY,
+    origin: 'Dubai',
+    shippingMethod: 'air'
+  };
+
+  const lines: ExtractedInvoiceLine[] = [
+    {
+      lineId: 'comp-1',
+      rowIndex: 1,
+      sourceFileIndex: 0,
+      sourceFileName: 'inv.jpg',
+      originalName: 'IPHONE 13 PRO MAX OLED',
+      unitPrice: 175,
+      aiNeedsReview: false
+    },
+    {
+      // Same product name on second row — initially duplicates row 1 until its Company is changed individually
+      lineId: 'comp-2',
+      rowIndex: 2,
+      sourceFileIndex: 0,
+      sourceFileName: 'inv.jpg',
+      originalName: 'IPHONE 13 PRO MAX OLED',
+      unitPrice: 178,
+      aiNeedsReview: false
+    }
+  ];
+
+  const initialReview = buildReviewedInvoiceRows(
+    lines,
+    catalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    [],
+    batchDefaults
+  );
+
+  // Inherited selected batch company 'Dubai VX' WITHOUT auto-replacing with catalog item's 'Naji Hassan'
+  assert.equal(initialReview.rows[0].companyName, 'Dubai VX');
+  assert.equal(initialReview.rows[0].matchedPart?.companyName, 'Naji Hassan');
+  assert.ok(initialReview.rows[0].differentCompanyOrShipmentNotice);
+  assert.equal(initialReview.rows[1].companyName, 'Dubai VX');
+  assert.equal(initialReview.rows[0].isDuplicateDraft, true);
+  assert.equal(initialReview.rows[1].isDuplicateDraft, true);
+
+  // User changes ONLY row 2's Company individually to 'Naji Hassan'
+  const editedRows = initialReview.rows.map((r, idx) =>
+    idx === 1 ? { ...r, companyName: 'Naji Hassan' } : r
+  );
+  const reEvaluated = evaluateReviewedInvoiceRows(
+    editedRows,
+    [],
+    batchDefaults.companyName,
+    batchDefaults.shippingMethod
+  );
+
+  // Separate Companies now make them distinct SKUs (no false duplicate!), and row 2's notice clears since it matches catalog's 'Naji Hassan' Air
+  assert.equal(reEvaluated.rows[0].companyName, 'Dubai VX');
+  assert.equal(reEvaluated.rows[1].companyName, 'Naji Hassan');
+  assert.equal(reEvaluated.rows[0].isDuplicateDraft, false);
+  assert.equal(reEvaluated.rows[1].isDuplicateDraft, false);
+  assert.ok(reEvaluated.rows[0].differentCompanyOrShipmentNotice);
+  assert.equal(reEvaluated.rows[1].differentCompanyOrShipmentNotice, null);
+
+  // Confirm & Import transfers each row's selected company & locks manual company override only on edited row 2
+  const { importedRows, skippedCount } = buildBulkDraftRowsFromInvoice(
+    reEvaluated.rows,
+    'AED',
+    batchDefaults,
+    TEST_CTX,
+    []
+  );
+  assert.equal(skippedCount, 0);
+  assert.equal(importedRows.length, 2);
+  assert.equal(importedRows[0].companyName, 'Dubai VX');
+  assert.equal(importedRows[0].overrides?.companyName, false);
+  assert.equal(importedRows[1].companyName, 'Naji Hassan');
+  assert.equal(importedRows[1].overrides?.companyName, true);
+
+  // Bulk evaluator preserves company-specific SKU rules: Row 1 is a New SKU (DX-...), Row 2 updates DX-000601 under Naji Hassan!
+  const bulkEval = evaluateBulkRows(importedRows, catalog, ARCHIVED_CATALOG, batchDefaults, 7.23);
+  assert.equal(bulkEval.evaluated[0].effectiveIntent, 'add');
+  assert.notEqual(bulkEval.evaluated[0].resolvedId, 'DX-000601');
+  assert.equal(bulkEval.evaluated[1].effectiveIntent, 'update');
+  assert.equal(bulkEval.evaluated[1].resolvedId, 'DX-000601');
+});
+
+test('Invoice Scanner USD Currency: maps supplier USD + cargo into landed USD+ without AED/RMB conversion and preserves shipping recalculation', () => {
+  const catalog: SparePartItem[] = [
+    {
+      id: 'DX-000701',
+      name: 'IPHONE 13 PRO MAX OLED',
+      cat: 'IPhone / LCD',
+      d: 0,
+      usd: 52.65,
+      yuan: 0,
+      salesPrice: 68,
+      salesPriceD: 249.56,
+      expense: 0.65,
+      companyName: 'Naji Hassan',
+      shippingMethod: 'air',
+      origin: 'China',
+      isCustom: true
+    }
+  ];
+
+  const batchDefaults: BulkBatchDefaults = {
+    ...TEST_DEFAULTS,
+    companyName: 'Naji Hassan',
+    category: BULK_AUTO_DETECT_CATEGORY,
+    origin: 'China',
+    shippingMethod: 'air'
+  };
+
+  const reviewed = buildReviewedInvoiceRows(
+    [
+      {
+        lineId: 'usd-1',
+        rowIndex: 1,
+        sourceFileIndex: 0,
+        sourceFileName: 'usd_invoice.pdf',
+        originalName: 'IPHONE 13 PRO MAX OLED',
+        unitPrice: 48.5,
+        aiNeedsReview: false
+      },
+      {
+        lineId: 'usd-2',
+        rowIndex: 2,
+        sourceFileIndex: 0,
+        sourceFileName: 'usd_invoice.pdf',
+        originalName: 'LCD TECNO SPARK 20 PRO',
+        unitPrice: 12.25,
+        aiNeedsReview: false
+      }
+    ],
+    catalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    [],
+    batchDefaults
+  );
+
+  assert.equal(reviewed.rows[0].status, 'exact');
+  assert.equal(reviewed.rows[0].skuId, 'DX-000701');
+  assert.equal(reviewed.rows[0].companyName, 'Naji Hassan');
+
+  const { importedRows, skippedCount } = buildBulkDraftRowsFromInvoice(
+    reviewed.rows,
+    'USD',
+    batchDefaults,
+    TEST_CTX,
+    []
+  );
+
+  assert.equal(skippedCount, 0);
+  assert.equal(importedRows.length, 2);
+
+  // Row 1: Supplier USD $48.50 + Air cargo $0.65 = $49.15 landed USD+, no AED/RMB conversion
+  assert.equal(importedRows[0].dInput, '');
+  assert.equal(importedRows[0].yuanInput, '');
+  assert.equal(importedRows[0].expenseInput, '0.65');
+  assert.equal(Number(importedRows[0].usdInput), 49.15);
+  assert.equal(importedRows[0].overrides?.usd, true);
+  assert.equal(importedRows[0].overrides?.d, false);
+  assert.equal(importedRows[0].overrides?.yuan, false);
+  // Preserves existing NAJI salesPrice ($68)
+  assert.equal(importedRows[0].salesPriceInput, '68');
+  assert.equal(importedRows[0].salesPriceManual, true);
+  assert.equal(importedRows[0].najiSalesRestored, true);
+  assert.equal(importedRows[0].overrides?.salesPrice, true);
+
+  // Row 2: New product $12.25 USD + $0.65 Air cargo = $12.90 landed USD+
+  assert.equal(importedRows[1].dInput, '');
+  assert.equal(importedRows[1].yuanInput, '');
+  assert.equal(Number(importedRows[1].usdInput), 12.9);
+  assert.equal(importedRows[1].overrides?.usd, true);
+
+  // Switching row 1 shipping method Air ($0.65) -> Sea ($0.20) adjusts landed USD+ cleanly: 49.15 - 0.65 + 0.20 = 48.70
+  const seaUpdated = recalculateBulkRowFields(importedRows[0], 'shipping', 'sea', TEST_CTX);
+  assert.equal(seaUpdated.shippingMethod, 'sea');
+  assert.equal(Number(seaUpdated.usdInput), 48.7);
+  assert.equal(seaUpdated.dInput, '');
+  assert.equal(seaUpdated.yuanInput, '');
+
+  // Bulk Price Settings Default Yuan=100 MUST NOT overwrite scanned USD invoice price unless user confirms overwrite!
+  const usdConflict = countBulkPriceManualConflicts(
+    importedRows,
+    { defaultDirham: '', defaultYuan: '100', defaultSales: '', autoApplyToNewRows: false },
+    { mode: 'all' }
+  );
+  assert.equal(usdConflict, 2);
+});
+
+test('Invoice Scanner NAJI Matching: prioritizes batch Company + Shipment, marks ambiguous variants as Needs Review, supports editable SKU ID & loss warnings', () => {
+  const multiCatalog: SparePartItem[] = [
+    {
+      id: 'DX-000100',
+      name: 'IPHONE 13 PRO MAX OLED',
+      cat: 'IPhone / LCD',
+      d: 185,
+      usd: 51.06,
+      yuan: 0,
+      salesPrice: 62,
+      salesPriceD: 227.54,
+      expense: 0.65,
+      companyName: 'Dubai VX',
+      shippingMethod: 'air',
+      origin: 'Dubai',
+      isCustom: true
+    },
+    {
+      id: 'DX-000601',
+      name: 'IPHONE 13 PRO MAX OLED',
+      cat: 'IPhone / LCD',
+      d: 0,
+      usd: 49.2,
+      yuan: 354.27,
+      salesPrice: 54,
+      salesPriceD: 198.18,
+      expense: 0.2,
+      companyName: 'Naji Hassan',
+      shippingMethod: 'sea',
+      origin: 'China',
+      isCustom: true
+    },
+    {
+      id: 'DX-000801',
+      name: 'LCD IPHONE X14 PRO MAX GX',
+      cat: 'IPhone / LCD',
+      d: 150,
+      usd: 41.5,
+      yuan: 0,
+      salesPrice: 50,
+      salesPriceD: 183.5,
+      expense: 0.65,
+      companyName: 'Naji Hassan',
+      shippingMethod: 'sea',
+      origin: 'China',
+      isCustom: true
+    },
+    {
+      id: 'DX-000802',
+      name: 'LCD IPHONE X14 PRO MAX JH',
+      cat: 'IPhone / LCD',
+      d: 140,
+      usd: 38.77,
+      yuan: 0,
+      salesPrice: 46,
+      salesPriceD: 168.82,
+      expense: 0.65,
+      companyName: 'Naji Hassan',
+      shippingMethod: 'sea',
+      origin: 'China',
+      isCustom: true
+    }
+  ];
+
+  const batchNajiSea: BulkBatchDefaults = {
+    ...TEST_DEFAULTS,
+    companyName: 'Naji Hassan',
+    category: BULK_AUTO_DETECT_CATEGORY,
+    origin: 'China',
+    shippingMethod: 'sea'
+  };
+
+  // Same name exists for Dubai VX (Air) & Naji Hassan (Sea) -> prioritizes Naji Hassan (Sea) DX-000601!
+  const reviewed = buildReviewedInvoiceRows(
+    [
+      {
+        lineId: 'prio-1',
+        rowIndex: 1,
+        sourceFileIndex: 0,
+        sourceFileName: 'inv.png',
+        originalName: 'IPHONE 13 PRO MAX OLED',
+        unitPrice: 55, // Higher USD cost than old $54 Sales price -> preserved $54 triggers loss warning!
+        aiNeedsReview: false
+      },
+      {
+        lineId: 'amb-gx-jh',
+        rowIndex: 2,
+        sourceFileIndex: 0,
+        sourceFileName: 'inv.png',
+        originalName: 'LCD IPHONE 14 PRO MAX',
+        unitPrice: 40,
+        aiNeedsReview: false
+      },
+      {
+        lineId: 'new-custom-id',
+        rowIndex: 3,
+        sourceFileIndex: 0,
+        sourceFileName: 'inv.png',
+        originalName: 'LCD IPHONE X16 PRO MAX OLED',
+        unitPrice: 75,
+        aiNeedsReview: false
+      }
+    ],
+    multiCatalog,
+    AUTHENTIC_GOOGLE_SHEET_CATEGORIES,
+    [],
+    batchNajiSea
+  );
+
+  // Row 1 matched Naji Hassan Sea (DX-000601) rather than Dubai VX Air (DX-000100)
+  assert.equal(reviewed.rows[0].status, 'exact');
+  assert.equal(reviewed.rows[0].matchedPart?.id, 'DX-000601');
+  assert.equal(reviewed.rows[0].skuId, 'DX-000601');
+  assert.equal(reviewed.rows[0].selected, true);
+
+  // Row 2 has ambiguous GX vs JH -> explicitly marked 'needs_review' & left UNSELECTED (never forces a guess)
+  assert.equal(reviewed.rows[1].matchConfidence, 'possible');
+  assert.equal(reviewed.rows[1].status, 'needs_review');
+  assert.equal(reviewed.rows[1].selected, false);
+  assert.equal(reviewed.rows[1].skuId, '');
+  assert.ok(reviewed.rows[1].reviewReasons.some((msg) => msg.includes('Ambiguous')));
+
+  // User confirms GX candidate for Row 2 and enters a custom SKU ID on new Row 3
+  const userConfirmedRows = reviewed.rows.map((r, idx) => {
+    if (idx === 1) {
+      return {
+        ...r,
+        selected: true,
+        editedName: multiCatalog[2].name,
+        matchedPart: multiCatalog[2],
+        matchConfidence: 'exact' as const,
+        confirmedByUser: true,
+        cat: multiCatalog[2].cat,
+        skuId: 'DX-000801'
+      };
+    }
+    if (idx === 2) {
+      return {
+        ...r,
+        skuId: 'DX-CUSTOM-901',
+        idManuallyEdited: true
+      };
+    }
+    return r;
+  });
+
+  const reEval = evaluateReviewedInvoiceRows(
+    userConfirmedRows,
+    [],
+    batchNajiSea.companyName,
+    batchNajiSea.shippingMethod
+  );
+  assert.equal(reEval.rows[1].status, 'exact');
+  assert.equal(reEval.rows[1].skuId, 'DX-000801');
+  assert.equal(reEval.rows[2].status, 'new');
+  assert.equal(reEval.rows[2].skuId, 'DX-CUSTOM-901');
+
+  const { importedRows } = buildBulkDraftRowsFromInvoice(
+    reEval.rows,
+    'USD',
+    batchNajiSea,
+    TEST_CTX,
+    []
+  );
+  assert.equal(importedRows.length, 3);
+
+  // Row 1 preserves DX-000601's Sales Price ($54), while new landed cost $55.20 > $54 triggers loss warning!
+  assert.equal(importedRows[0].salesPriceInput, '54');
+  assert.equal(Number(importedRows[0].usdInput), 55.2);
+  assert.equal(getRowLossWarning(Number(importedRows[0].usdInput), importedRows[0].salesPriceInput).isLoss, true);
+
+  // Row 2 carries DX-000801's preserved Sales Price ($50)
+  assert.equal(importedRows[1].salesPriceInput, '50');
+  assert.equal(getRowLossWarning(Number(importedRows[1].usdInput), importedRows[1].salesPriceInput).isLoss, false);
+
+  // Row 3 carries manually edited SKU ID DX-CUSTOM-901 into Bulk Product Entry
+  assert.equal(importedRows[2].skuId, 'DX-CUSTOM-901');
+  assert.equal(importedRows[2].idManuallyEdited, true);
+
+  const evalBulk = evaluateBulkRows(importedRows, multiCatalog, ARCHIVED_CATALOG, batchNajiSea, 7.23);
+  assert.equal(evalBulk.evaluated[0].resolvedId, 'DX-000601');
+  assert.equal(evalBulk.evaluated[0].effectiveIntent, 'update');
+  assert.equal(evalBulk.evaluated[1].resolvedId, 'DX-000801');
+  assert.equal(evalBulk.evaluated[1].effectiveIntent, 'update');
+  assert.equal(evalBulk.evaluated[2].resolvedId, 'DX-CUSTOM-901');
+  assert.equal(evalBulk.evaluated[2].effectiveIntent, 'add');
+});
+
+test('Invoice Scanner Rate-Limit Handling: Retry-After priority, exponential backoff with jitter (max 3 attempts) & distinct error classification', () => {
+  assert.equal(MAX_INVOICE_SCAN_RETRIES, 3);
+
+  // Respects server Retry-After header/seconds directly when present
+  const delayRetryAfter = computeRateLimitRetryDelayMs(0, 9, () => 0.5);
+  assert.ok(delayRetryAfter >= 9000 && delayRetryAfter <= 9350);
+
+  // Exponential backoff with jitter when Retry-After is absent: attempt 0 -> ~2s, 1 -> ~4s, 2 -> ~8s
+  assert.equal(computeRateLimitRetryDelayMs(0, null, () => 0), 2000);
+  assert.equal(computeRateLimitRetryDelayMs(0, null, () => 1), 2600);
+  assert.equal(computeRateLimitRetryDelayMs(1, null, () => 0), 4000);
+  assert.equal(computeRateLimitRetryDelayMs(1, null, () => 0.5), 4600);
+  assert.equal(computeRateLimitRetryDelayMs(2, null, () => 0), 8000);
+  assert.equal(computeRateLimitRetryDelayMs(2, null, () => 1), 10400);
+
+  // Temporary 429 rate limit -> retryable with parsed Retry-After
+  const tempRate = classifyClientScanResponseError(
+    429,
+    { errorCode: 'GEMINI_RATE_LIMITED', message: 'Gemini AI is temporarily busy (rate limit reached).' },
+    '6'
+  );
+  assert.equal(tempRate.kind, 'rate_limit');
+  assert.equal(tempRate.retryable, true);
+  assert.equal(tempRate.retryAfterSeconds, 6);
+
+  // Exhausted quota -> NOT retryable (stops immediately instead of retrying endlessly)
+  const quotaOut = classifyClientScanResponseError(
+    429,
+    { errorCode: 'GEMINI_QUOTA_EXHAUSTED', message: 'Quota exhausted.', retryable: false },
+    null
+  );
+  assert.equal(quotaOut.kind, 'quota_exhausted');
+  assert.equal(quotaOut.retryable, false);
+
+  // Invalid API key -> auth_error, NOT retryable
+  const authFail = classifyClientScanResponseError(
+    403,
+    { errorCode: 'GEMINI_AUTH_ERROR', message: 'Invalid API key.' },
+    null
+  );
+  assert.equal(authFail.kind, 'auth_error');
+  assert.equal(authFail.retryable, false);
+
+  // Network error -> network_error, retryable
+  const netFail = classifyClientScanResponseError(
+    503,
+    { errorCode: 'GEMINI_NETWORK_ERROR', message: 'Temporary network error.' },
+    null
+  );
+  assert.equal(netFail.kind, 'network_error');
+  assert.equal(netFail.retryable, true);
+
+  // Extraction/parse failure -> extraction_error, NOT retryable
+  const parseFail = classifyClientScanResponseError(
+    502,
+    { errorCode: 'INVOICE_PARSE_ERROR', message: 'Could not read lines.' },
+    null
+  );
+  assert.equal(parseFail.kind, 'extraction_error');
+  assert.equal(parseFail.retryable, false);
+});
+
+
+
+
+
+
 

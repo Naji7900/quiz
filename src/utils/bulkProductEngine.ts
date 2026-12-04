@@ -63,12 +63,28 @@ export interface BulkPriceApplyOptions {
   overwriteManualOverrides?: boolean;
 }
 
+export const BULK_AUTO_DETECT_CATEGORY = '__auto_detect__';
+
+export function isAutoDetectCategoryMode(category?: string): boolean {
+  return !category || category === BULK_AUTO_DETECT_CATEGORY;
+}
+
+export type BulkCategorySource = 'manual' | 'catalog' | 'auto';
+
+export interface CategorySuggestionResult {
+  status: 'suggested' | 'ambiguous' | 'none';
+  category: string | null;
+  candidates: string[];
+  reason?: string;
+}
+
 export interface BulkDraftRow {
   draftId: string;
   name: string;
   skuId: string;
   idManuallyEdited: boolean;
   cat: string;
+  catSource?: BulkCategorySource;
   companyName: string;
   shippingMethod: 'air' | 'sea';
   origin: 'Dubai' | 'China';
@@ -89,6 +105,8 @@ export interface BulkDraftRow {
   syncError?: string;
   submitRequestId?: string;
   syncedPart?: SparePartItem;
+  /** True when salesPriceInput was populated automatically by Fill NAJI Sales */
+  najiSalesRestored?: boolean;
 }
 
 export interface BulkEvaluatedRow {
@@ -184,12 +202,19 @@ export function createEmptyBulkDraftRow(
 ): BulkDraftRow {
   const shipping = overrides.shippingMethod || defaults.shippingMethod || 'air';
   const defaultExp = shipping === 'sea' ? defaults.seaCargoRate : defaults.airCargoRate;
+  const defaultCategory = isAutoDetectCategoryMode(defaults.category)
+    ? ''
+    : (defaults.category || 'IPhone / LCD');
+  const sanitizedOverrides = { ...overrides };
+  if (sanitizedOverrides.cat === BULK_AUTO_DETECT_CATEGORY) {
+    sanitizedOverrides.cat = '';
+  }
   let row: BulkDraftRow = {
     draftId: `bdr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     name: '',
     skuId: '',
     idManuallyEdited: false,
-    cat: defaults.category || 'IPhone / LCD',
+    cat: defaultCategory,
     companyName: defaults.companyName || '',
     shippingMethod: shipping,
     origin: overrides.origin || defaults.origin || 'Dubai',
@@ -204,7 +229,7 @@ export function createEmptyBulkDraftRow(
     overrides: {},
     userAction: 'auto',
     syncState: 'idle',
-    ...overrides
+    ...sanitizedOverrides
   };
 
   if (priceDefaults?.autoApplyToNewRows) {
@@ -476,8 +501,16 @@ export function applyBatchDefaultsToRows(
     if (forceReplaceOverrides || !overrides.companyName) {
       updated.companyName = nextDefaults.companyName || '';
     }
-    if (forceReplaceOverrides || !overrides.cat) {
+    if (isAutoDetectCategoryMode(nextDefaults.category)) {
+      if (forceReplaceOverrides) {
+        updated.cat = '';
+        updated.catSource = undefined;
+      } else if (updated.cat === BULK_AUTO_DETECT_CATEGORY) {
+        updated.cat = '';
+      }
+    } else if (forceReplaceOverrides || !overrides.cat) {
       updated.cat = nextDefaults.category || updated.cat;
+      updated.catSource = undefined;
     }
     if (forceReplaceOverrides || !overrides.dateAdded) {
       updated.dateAdded = nextDefaults.dateAdded || updated.dateAdded;
@@ -677,9 +710,75 @@ export function applyBulkPriceSettingsToRows(
   return { rows: nextRows, updatedCount, skippedManualCount };
 }
 
+const CATALOG_TOKEN_ALIASES: Record<string, string[]> = {
+  samsung: ['sam'],
+  sam: ['samsung'],
+  battery: ['bat', 'batt'],
+  bat: ['battery'],
+  batt: ['battery'],
+  original: ['org', 'orig', 'orginal'],
+  org: ['original', 'orginal'],
+  orig: ['original', 'orginal'],
+  orginal: ['original'],
+  hot: ['hote'],
+  hote: ['hot'],
+  plus: ['pluse'],
+  pluse: ['plus'],
+  switch: ['swich'],
+  swich: ['switch'],
+  huawei: ['huawie'],
+  huawie: ['huawei'],
+  smart: ['samart'],
+  samart: ['smart'],
+  incell: ['incel'],
+  incel: ['incell'],
+  microscope: ['microscobe'],
+  microscobe: ['microscope'],
+  backglass: ['glass'],
+  tray: ['try'],
+  try: ['tray'],
+  iphone: ['apple']
+};
+
+function expandQueryTokenVariants(token: string): string[] {
+  const variants = new Set<string>([token]);
+  const mapped = CATALOG_TOKEN_ALIASES[token];
+  if (mapped) mapped.forEach((m) => variants.add(m));
+
+  // iPhone X-convention in catalog: "14" <-> "x14", "13" <-> "x13", "xr" <-> "xxr", "xs" <-> "xxs"
+  if (/^\d{1,2}$/.test(token)) {
+    const num = parseInt(token, 10);
+    if (num >= 7 && num <= 19) variants.add(`x${token}`);
+  } else if (/^x(\d{1,2})$/.test(token)) {
+    variants.add(token.slice(1));
+  } else if (token === 'xr' || token === 'xs') {
+    variants.add(`x${token}`);
+  } else if (token === 'xxr' || token === 'xxs') {
+    variants.add(token.slice(1));
+  }
+
+  return Array.from(variants);
+}
+
+function tokenMatchesHaystack(token: string, haystack: string, haystackWords: string[]): boolean {
+  if (haystack.includes(token)) return true;
+  const variants = expandQueryTokenVariants(token);
+  for (const v of variants) {
+    if (v === token) continue;
+    // Word-boundary check for short x-prefixed or digit variants prevents false hits inside unrelated IDs
+    if (/^\d{1,2}$/.test(v) || /^x\d{1,2}$/.test(v) || v.length <= 3) {
+      if (haystackWords.some((w) => w === v || w.startsWith(v))) return true;
+    } else if (haystack.includes(v)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Autocomplete search against existing catalog parts.
- * Strictly filters by effective row category BEFORE matching Product Name / ID when a category filter is supplied.
+ * - When a concrete categoryFilter is provided: strictly scopes matches to that category BEFORE matching Product Name / ID.
+ * - When categoryFilter is empty or BULK_AUTO_DETECT_CATEGORY: searches across ALL categories and supports naming/model variations.
  */
 export function searchCatalogSuggestions(
   query: string,
@@ -690,12 +789,13 @@ export function searchCatalogSuggestions(
   const q = normalizeProductKey(query);
   if (!q) return [];
 
-  const categoryFilter =
+  const rawCategoryFilter =
     typeof categoryFilterOrLimit === 'string' ? categoryFilterOrLimit.trim() : '';
+  const categoryFilter = isAutoDetectCategoryMode(rawCategoryFilter) ? '' : rawCategoryFilter;
   const limit =
     typeof categoryFilterOrLimit === 'number'
       ? categoryFilterOrLimit
-      : (maybeLimit ?? 12);
+      : (maybeLimit ?? 15);
 
   const normalizedCatFilter = categoryFilter ? normalizeCategoryKey(categoryFilter) : '';
   const categoryScopedParts = normalizedCatFilter
@@ -704,21 +804,34 @@ export function searchCatalogSuggestions(
 
   if (categoryScopedParts.length === 0) return [];
 
-  const tokens = q.split(' ').filter(Boolean);
+  const tokens = q.split(/[\s,/]+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+
   const scored: { part: SparePartItem; rank: number }[] = [];
 
   for (const p of categoryScopedParts) {
     const pName = normalizeProductKey(p.name);
     const pId = normalizeProductKey(p.id);
     const pComp = normalizeProductKey(p.companyName);
-    const combined = `${pName} ${pId} ${pComp}`;
-    if (!tokens.every((t) => combined.includes(t))) continue;
+    const pCat = normalizeCategoryKey(p.cat);
+    const baseCombined = `${pName} ${pId} ${pComp}`;
+    const fullCombined = normalizedCatFilter ? baseCombined : `${baseCombined} ${pCat}`;
+    const fullWords = fullCombined.split(/[\s,/+-]+/).filter(Boolean);
+
+    if (!tokens.every((t) => tokenMatchesHaystack(t, fullCombined, fullWords))) continue;
+
+    const nameWords = pName.split(/[\s,/+-]+/).filter(Boolean);
+    const allInNameDirect = tokens.every((t) => pName.includes(t));
+    const allInNameOrAlias = tokens.every((t) => tokenMatchesHaystack(t, pName, nameWords));
 
     let rank = 10;
     if (pName === q) rank = 0;
     else if (pName.startsWith(q)) rank = 1;
     else if (pId === q) rank = 2;
     else if (pName.includes(q)) rank = 3;
+    else if (allInNameDirect) rank = 4;
+    else if (allInNameOrAlias) rank = 5;
+    else if (tokens.every((t) => tokenMatchesHaystack(t, `${pName} ${pCat}`, `${pName} ${pCat}`.split(/[\s,/+-]+/).filter(Boolean)))) rank = 6;
     scored.push({ part: p, rank });
   }
 
@@ -726,10 +839,340 @@ export function searchCatalogSuggestions(
   return scored.slice(0, limit).map((s) => s.part);
 }
 
+const KNOWN_CATEGORY_BRANDS = [
+  'SAMSUNG',
+  'IPHONE',
+  'REDMI',
+  'MOTOROLA',
+  'OPPO',
+  'REALME',
+  'TECNO',
+  'INFINIX',
+  'ITEL',
+  'HONOR',
+  'HUAWIE',
+  'VIVO',
+  'ZTE',
+  'MINI'
+] as const;
+
+const KNOWN_PART_TYPES = [
+  'BATTERY',
+  'FLEX CHARGER',
+  'BACK GLASS',
+  'FLEX CABLE',
+  'COVER',
+  'FINGER',
+  'SPEAKER',
+  'SENSOR',
+  'FLASH',
+  'SIM TRY',
+  'SWICH',
+  'VOLUME',
+  'USB',
+  'BIRTAA',
+  'TOOL',
+  'HUFAR',
+  'LCD'
+] as const;
+
+function resolveRegisteredCategoryMatch(
+  candidate: string,
+  registeredCategories: string[]
+): string | null {
+  if (!candidate) return null;
+  if (registeredCategories.includes(candidate)) return candidate;
+  const normTarget = normalizeCategoryKey(candidate);
+  const exactNorm = registeredCategories.find((c) => normalizeCategoryKey(c) === normTarget);
+  return exactNorm || null;
+}
+
+function parseBrandAndTypeFromCategory(cat: string): { brand: string | null; partType: string | null } {
+  const upper = normalizeCategoryKey(cat).toUpperCase();
+  let brand: string | null = null;
+  for (const b of KNOWN_CATEGORY_BRANDS) {
+    if (new RegExp(`\\b${b}\\b`, 'i').test(upper)) {
+      brand = b;
+      break;
+    }
+  }
+  let partType: string | null = null;
+  for (const pt of KNOWN_PART_TYPES) {
+    if (upper.includes(pt)) {
+      partType = pt;
+      break;
+    }
+  }
+  return { brand, partType };
+}
+
+function findRegisteredCategoryForBrandAndType(
+  brand: string | null,
+  partType: string | null,
+  registeredCategories: string[]
+): string[] {
+  if (!registeredCategories.length) return [];
+  const matches: string[] = [];
+  for (const cat of registeredCategories) {
+    const parsed = parseBrandAndTypeFromCategory(cat);
+    if (brand && parsed.brand !== brand) continue;
+    if (partType && parsed.partType !== partType) continue;
+    if (!brand && !partType) continue;
+    matches.push(cat);
+  }
+  return matches;
+}
+
+function detectExplicitPartTypeFromName(normUpper: string): string | null {
+  if (/\b(BATTERY|BAT|BATT)\b/.test(normUpper)) return 'BATTERY';
+  if (/\b(FLEX\s*CHARGER|CHARGER|CHARGING\s*FLEX|SUB\s*BOARD|SUBBOARD|CC\s*BOARD)\b/.test(normUpper)) return 'FLEX CHARGER';
+  if (/\b(BACK\s*GLASS|BACKGLASS)\b/.test(normUpper)) return 'BACK GLASS';
+  if (/\b(FLEX\s*CABLE|MAIN\s*FLEX|CABLE)\b/.test(normUpper)) return 'FLEX CABLE';
+  if (/\b(FINGER|FINGERPRINT)\b/.test(normUpper)) return 'FINGER';
+  if (/\b(SPEAKER|EARPIECE|BUZZER|RINGER)\b/.test(normUpper)) return 'SPEAKER';
+  if (/\b(SENSOR|PROXIMITY)\b/.test(normUpper)) return 'SENSOR';
+  if (/\bFLASH\b/.test(normUpper)) return 'FLASH';
+  if (/\b(SIM\s*TRAY|SIM\s*TRY|SIM\s+SAM|TRAY)\b/.test(normUpper) || /^SIM\s+/i.test(normUpper)) return 'SIM TRY';
+  if (/\b(SWICH|SWITCH|POWER\s*BUTTON)\b/.test(normUpper)) return 'SWICH';
+  if (/\b(VOLUME|VOLUMEN|VOL\s*BUTTON)\b/.test(normUpper)) return 'VOLUME';
+  if (/\bUSB\b/.test(normUpper)) return 'USB';
+  if (/\b(BIRTA|BIRTAA)\b/.test(normUpper)) return 'BIRTAA';
+  if (/\b(COVER|HOUSING|BACK\s*COVER)\b/.test(normUpper)) return 'COVER';
+  if (/\b(HUFAR|HUUFAR)\b/.test(normUpper)) return 'HUFAR';
+  if (/\b(TOOL|CUTTER|MICROSCOPE|MICROSCOBE|HEAT\s*REMOVER|SCREWDRIVER)\b/.test(normUpper)) return 'TOOL';
+  if (/\b(LCD|OLED|GX|ZY|JH|DD|INCEL|INCELL|SCREEN|DISPLAY|TOUCH)\b/.test(normUpper)) return 'LCD';
+  return null;
+}
+
+function detectBrandFromName(normUpper: string): string | null {
+  if (/\b(SAMSUNG|SAM|GALAXY)\b/.test(normUpper)) return 'SAMSUNG';
+  if (/\b(IPHONE|APPLE)\b/.test(normUpper)) return 'IPHONE';
+  if (/\b(REDMI|XIAOMI|POCO)\b/.test(normUpper)) return 'REDMI';
+  if (/\b(TECNO|CAMON|POP)\b/.test(normUpper)) return 'TECNO';
+  if (/\b(INFINIX|HOT|HOTE)\b/.test(normUpper)) return 'INFINIX';
+  if (/\bITEL\b/.test(normUpper)) return 'ITEL';
+  if (/\b(MOTOROLA|MOTO)\b/.test(normUpper)) return 'MOTOROLA';
+  if (/\bOPPO\b/.test(normUpper)) return 'OPPO';
+  if (/\bREALME\b/.test(normUpper)) return 'REALME';
+  if (/\bHONOR\b/.test(normUpper)) return 'HONOR';
+  if (/\b(HUAWIE|HUAWEI)\b/.test(normUpper)) return 'HUAWIE';
+  if (/\bVIVO\b/.test(normUpper)) return 'VIVO';
+  if (/\bZTE\b/.test(normUpper)) return 'ZTE';
+  if (/\b(MINI|BMB|RUMAAN|HORMUUD|SAHAL|RAYAN)\b/.test(normUpper)) return 'MINI';
+
+  // Quality/model cues unique to a brand in spare parts domain
+  // e.g., GX 14 PRO MAX, ZY 13 PRO, JH 12, DD 15 PRO MAX
+  if (
+    /\b(GX|ZY|JH|DD)\b/.test(normUpper) &&
+    /\b(X?(?:1[0-7]|[6-8]|XR|XS)\b|PRO\s*MAX|PRO|PLUS|PLUSE|MINI)\b/.test(normUpper)
+  ) {
+    return 'IPHONE';
+  }
+  // Tecno model codes (KL6, KL7, KL4, KM4, KM7, KJ5, KJ6, KJ7, KI5, KI7, CK6, BG6)
+  if (/\b(KL[467]|KM[47]|KJ[567]|KI[57]|CK[67]|BG6)\b/.test(normUpper)) return 'TECNO';
+  // Infinix X-codes & Smart series (X6517, X6720, X6882, X6832, etc., SMART 5..10)
+  if (/\b(X6\d{3}|SMART\s*(?:[5-9]|10))\b/.test(normUpper)) return 'INFINIX';
+  // Spark is Tecno (except note Smart is Infinix)
+  if (/\bSPARK\b/.test(normUpper)) return 'TECNO';
+
+  return null;
+}
+
+/**
+ * Smart Category Suggestion for Bulk Product Entry (Auto Detect mode):
+ * - Strictly returns categories present in `registeredCategories` (NEVER invents new categories).
+ * - Prioritizes actual existing catalog records (`parts`) when inferring brand/category for a model.
+ * - Never silently assigns an uncertain or ambiguous category (`status: 'ambiguous' | 'none'`).
+ */
+export function suggestCategoryForProductName(
+  name: string,
+  registeredCategories: string[],
+  parts: SparePartItem[] = []
+): CategorySuggestionResult {
+  const cleanName = (name || '').trim();
+  if (!cleanName || registeredCategories.length === 0) {
+    return { status: 'none', category: null, candidates: [] };
+  }
+
+  const normUpper = cleanName.toUpperCase().replace(/\s+/g, ' ').trim();
+  const explicitPartType = detectExplicitPartTypeFromName(normUpper);
+  const detectedBrand = detectBrandFromName(normUpper);
+
+  // 1) Prioritize actual existing catalog records matching query or model tokens
+  const directMatches = searchCatalogSuggestions(cleanName, parts, '', 30);
+  const directMatchedCats = Array.from(
+    new Set(
+      directMatches
+        .map((m) => resolveRegisteredCategoryMatch(m.cat, registeredCategories))
+        .filter((c): c is string => Boolean(c))
+    )
+  );
+
+  // Also check model-code matches (strip part-type words like LCD/BATTERY/FLEX so e.g. "BATTERY A12" finds "BATTERY SAM A12" or "A12" items)
+  const genericWords = new Set([
+    'LCD', 'OLED', 'BATTERY', 'BAT', 'BATT', 'FLEX', 'CHARGER', 'CABLE', 'COVER',
+    'BACK', 'GLASS', 'BACKGLASS', 'FINGER', 'SPEAKER', 'SENSOR', 'FLASH', 'SIM',
+    'TRY', 'TRAY', 'SWICH', 'SWITCH', 'VOLUME', 'USB', 'BIRTA', 'BIRTAA',
+    'ORIGINAL', 'ORG', 'ORIG', 'ORGINAL', 'NEW', 'PRO', 'MAX', 'PLUS', 'PLUSE',
+    'INCEL', 'INCELL', 'WF', 'NF', 'GX', 'ZY', 'JH', 'DD', '4G', '5G'
+  ]);
+  const queryTokens = normUpper.split(/[\s,/+-]+/).filter(Boolean);
+  const distinctiveTokens = queryTokens.filter((t) => !genericWords.has(t) && t.length >= 2);
+
+  let inferredBrandFromCatalog: string | null = null;
+  if (!detectedBrand && distinctiveTokens.length > 0) {
+    // Check catalog items containing all distinctive model tokens (e.g. ["A12"])
+    const modelMatches = parts.filter((p) => {
+      const hay = `${p.name} ${p.cat}`.toUpperCase();
+      return distinctiveTokens.every((dt) => new RegExp(`\\b${dt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(hay));
+    });
+    const modelBrands = new Set<string>();
+    for (const m of modelMatches) {
+      const parsed = parseBrandAndTypeFromCategory(m.cat);
+      if (parsed.brand) modelBrands.add(parsed.brand);
+    }
+    if (modelBrands.size === 1) {
+      inferredBrandFromCatalog = Array.from(modelBrands)[0];
+    }
+  }
+
+  const effectiveBrand = detectedBrand || inferredBrandFromCatalog;
+
+  // 2) If both Brand and explicit Part Type are known -> resolve strictly in registeredCategories
+  if (effectiveBrand && explicitPartType) {
+    const exactBrandTypeCats = findRegisteredCategoryForBrandAndType(
+      effectiveBrand,
+      explicitPartType,
+      registeredCategories
+    );
+    if (exactBrandTypeCats.length === 1) {
+      return {
+        status: 'suggested',
+        category: exactBrandTypeCats[0],
+        candidates: exactBrandTypeCats,
+        reason: `Matched ${effectiveBrand} + ${explicitPartType}`
+      };
+    }
+    if (exactBrandTypeCats.length > 1) {
+      // Handle e.g. ["INFINIX / BATTERY", "INFINIX/ BATTERY"] duplicate spacing in sheet by choosing catalog-preferred or first canonical
+      const normSet = new Set(exactBrandTypeCats.map((c) => normalizeCategoryKey(c).replace(/\s*\/\s*/g, '/')));
+      if (normSet.size === 1) {
+        return {
+          status: 'suggested',
+          category: exactBrandTypeCats[0],
+          candidates: [exactBrandTypeCats[0]],
+          reason: `Matched ${effectiveBrand} + ${explicitPartType}`
+        };
+      }
+      return {
+        status: 'ambiguous',
+        category: null,
+        candidates: exactBrandTypeCats,
+        reason: `Multiple registered categories match ${effectiveBrand} ${explicitPartType}`
+      };
+    }
+  }
+
+  // 3) Brand known, no explicit part type (e.g. "TECNO KL6")
+  if (effectiveBrand && !explicitPartType) {
+    // First check catalog matches for this exact query/model
+    if (directMatchedCats.length === 1) {
+      return {
+        status: 'suggested',
+        category: directMatchedCats[0],
+        candidates: directMatchedCats,
+        reason: 'Matched existing catalog category'
+      };
+    }
+    if (directMatchedCats.length > 1) {
+      return {
+        status: 'ambiguous',
+        category: null,
+        candidates: directMatchedCats,
+        reason: 'Multiple part categories exist for this model'
+      };
+    }
+    // If brand only has ONE registered category (e.g. TECNO -> TECNO /  LCD, OPPO -> OPPO / LCD, REALME -> REALME / LCD, MOTOROLA -> MOTOROLA / LCD)
+    const brandAllCats = findRegisteredCategoryForBrandAndType(effectiveBrand, null, registeredCategories);
+    if (brandAllCats.length === 1) {
+      return {
+        status: 'suggested',
+        category: brandAllCats[0],
+        candidates: brandAllCats,
+        reason: `Registered category for ${effectiveBrand}`
+      };
+    }
+    if (brandAllCats.length > 1) {
+      // Brand has multiple part categories (e.g. SAMSUNG or IPHONE) and user didn't specify LCD vs Battery vs Cover
+      return {
+        status: 'ambiguous',
+        category: null,
+        candidates: brandAllCats.slice(0, 6),
+        reason: `Specify part type for ${effectiveBrand}`
+      };
+    }
+  }
+
+  // 4) No brand detected, check standalone categories like TOOL / HUFAR or unambiguous direct catalog hits
+  if (explicitPartType === 'TOOL' || explicitPartType === 'HUFAR') {
+    const standalone = findRegisteredCategoryForBrandAndType(null, explicitPartType, registeredCategories);
+    if (standalone.length === 1) {
+      return {
+        status: 'suggested',
+        category: standalone[0],
+        candidates: standalone,
+        reason: `Matched ${explicitPartType}`
+      };
+    }
+  }
+
+  // Direct catalog matches without explicit brand (e.g. "SMART 9" -> INFINIX /  LCD if unique)
+  if (directMatchedCats.length === 1 && directMatches.length > 0) {
+    return {
+      status: 'suggested',
+      category: directMatchedCats[0],
+      candidates: directMatchedCats,
+      reason: 'Matched existing catalog category'
+    };
+  }
+  if (directMatchedCats.length > 1) {
+    return {
+      status: 'ambiguous',
+      category: null,
+      candidates: directMatchedCats.slice(0, 6),
+      reason: 'Multiple matching categories in catalog'
+    };
+  }
+
+  // Explicit part type only (no brand known, e.g. "BATTERY XYZ") -> ambiguous candidates for that part type
+  if (explicitPartType) {
+    const typeCats = findRegisteredCategoryForBrandAndType(null, explicitPartType, registeredCategories);
+    if (typeCats.length === 1) {
+      return {
+        status: 'suggested',
+        category: typeCats[0],
+        candidates: typeCats,
+        reason: `Matched ${explicitPartType}`
+      };
+    }
+    if (typeCats.length > 1) {
+      return {
+        status: 'ambiguous',
+        category: null,
+        candidates: typeCats.slice(0, 6),
+        reason: `Select brand for ${explicitPartType}`
+      };
+    }
+  }
+
+  return { status: 'none', category: null, candidates: [] };
+}
+
 /**
  * Populates a draft row from an existing catalog product selected in autocomplete:
  * - Preserves the user's selected batch Company, Shipment, and Origin (does NOT silently replace them).
  * - Preserves any prices already entered by the user; fills blank prices from the suggestion when helpful.
+ * - Populates exact database Category unless row already has a manual category override.
  * - Leaves Product ID resolution to 3-field identity matching (same Name+Company+Shipment updates & preserves ID;
  *   different Company/Shipment creates a separate SKU with a new unique ID).
  */
@@ -761,12 +1204,15 @@ export function applyExistingSuggestionToRow(
       }
     : {};
 
+  const hasManualCatOverride = Boolean(row.overrides?.cat);
+
   return {
     ...row,
     name: existing.name,
     skuId: '',
     idManuallyEdited: false,
-    cat: row.overrides?.cat ? row.cat : (existing.cat || row.cat),
+    cat: hasManualCatOverride ? row.cat : (existing.cat || row.cat),
+    catSource: hasManualCatOverride ? 'manual' : (existing.cat ? 'catalog' : row.catSource),
     expenseInput: exp,
     ...fillPrices,
     userAction: 'auto',
@@ -996,7 +1442,7 @@ export function evaluateBulkRows(
     if (!row.name.trim()) {
       validationErrors.push('Product Name is required');
     }
-    if (!row.cat.trim() || row.cat === '__custom__') {
+    if (!row.cat.trim() || row.cat === '__custom__' || row.cat === BULK_AUTO_DETECT_CATEGORY) {
       validationErrors.push('Category is required');
     }
     if (effectiveOrigin === 'Dubai' && dirhamNum <= 0 && usdNum <= 0) {
@@ -1255,7 +1701,9 @@ export function buildPartFromEvaluatedRow(ev: BulkEvaluatedRow): SparePartItem {
 export function parseBulkPasteText(
   rawText: string,
   defaults: BulkBatchDefaults,
-  ctx: BulkPricingContext
+  ctx: BulkPricingContext,
+  registeredCategories: string[] = [],
+  parts: SparePartItem[] = []
 ): BulkDraftRow[] {
   const lines = rawText
     .split(/\r?\n/)
@@ -1326,6 +1774,7 @@ export function parseBulkPasteText(
     idxDate = firstLower.findIndex((h) => h.includes('date'));
   }
 
+  const autoDetectMode = isAutoDetectCategoryMode(defaults.category);
   const out: BulkDraftRow[] = [];
   for (let i = startRow; i < parsedLines.length; i++) {
     const cols = parsedLines[i];
@@ -1374,11 +1823,30 @@ export function parseBulkPasteText(
     const uRaw = idxUsd >= 0 ? cleanNum(cols[idxUsd]) : '';
     const salesRaw = idxSales >= 0 ? cleanNum(cols[idxSales]) : '';
 
+    let resolvedCat = '';
+    let resolvedCatSource: BulkCategorySource | undefined;
+    if (rawCatCell) {
+      const regMatch = registeredCategories.length > 0
+        ? resolveRegisteredCategoryMatch(rawCatCell, registeredCategories)
+        : null;
+      resolvedCat = regMatch || rawCatCell;
+      resolvedCatSource = 'manual';
+    } else if (autoDetectMode) {
+      const sug = suggestCategoryForProductName(name, registeredCategories, parts);
+      if (sug.status === 'suggested' && sug.category) {
+        resolvedCat = sug.category;
+        resolvedCatSource = 'auto';
+      }
+    } else {
+      resolvedCat = defaults.category;
+    }
+
     let draft = createEmptyBulkDraftRow(defaults, {
       name,
       skuId: idxId >= 0 && cols[idxId] ? cols[idxId].trim() : '',
       idManuallyEdited: Boolean(idxId >= 0 && cols[idxId] && cols[idxId].trim()),
-      cat: rawCatCell || defaults.category,
+      cat: resolvedCat,
+      catSource: resolvedCatSource,
       companyName,
       shippingMethod,
       origin,
